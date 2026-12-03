@@ -1,8 +1,7 @@
 //! Generic strip and tile raster layout support.
 
-use std::fmt;
-
 use fornax_codec::{ByteOrder, Chunk, DecodeCompression, DecodeRequest, Predictor, SampleFormat};
+use mischief_api::IDiagnosis;
 
 use crate::constants::{PlanarConfiguration, TiffTag};
 use crate::value::{ValueAccessError, unsigned_vec_lookup};
@@ -733,17 +732,35 @@ impl<'a> RasterRequest<'a> {
 /// let error = fornax_tiff::raster::RasterLayout::from_directory(&Default::default()).unwrap_err();
 /// assert!(error.to_string().contains("TIFF tag"));
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
 pub enum RasterError {
     /// A required TIFF tag is absent.
+    #[diagnosis(description = "{0} is missing", code = "fornax::tiff::missing_tag")]
     MissingTag(Tag),
     /// A TIFF tag has a value that cannot be interpreted as an unsigned list.
+    #[diagnosis(
+        description = "{0} has an invalid unsigned value type",
+        code = "fornax::tiff::invalid_value_type"
+    )]
     InvalidValueType(Tag),
     /// A TIFF numeric value does not fit the platform address space.
+    #[diagnosis(
+        description = "{0} exceeds the platform address space",
+        code = "fornax::tiff::value_out_of_range"
+    )]
     ValueOutOfRange(Tag),
     /// A required TIFF dimension has value zero.
+    #[diagnosis(
+        description = "{0} must not be zero",
+        code = "fornax::tiff::zero_dimension"
+    )]
     ZeroDimension(Tag),
     /// The offset and byte-count lists have different lengths.
+    #[diagnosis(
+        description = "TIFF chunk offsets and byte counts differ: {offsets} offsets, {byte_counts} byte counts",
+        code = "fornax::tiff::chunk_list_length_mismatch"
+    )]
     ChunkListLengthMismatch {
         /// Number of offsets.
         offsets: usize,
@@ -751,6 +768,10 @@ pub enum RasterError {
         byte_counts: usize,
     },
     /// Chunk geometry requires a different number of locations.
+    #[diagnosis(
+        description = "TIFF raster geometry requires {expected} chunks, found {found}",
+        code = "fornax::tiff::chunk_count_mismatch"
+    )]
     ChunkCountMismatch {
         /// Chunk count required by the image geometry.
         expected: usize,
@@ -758,13 +779,25 @@ pub enum RasterError {
         found: usize,
     },
     /// The number of chunks cannot fit the platform address space.
+    #[diagnosis(
+        description = "TIFF chunk count overflows",
+        code = "fornax::tiff::chunk_count_overflow"
+    )]
     ChunkCountOverflow,
     /// A chunk's offset plus byte count cannot fit the platform address space.
+    #[diagnosis(
+        description = "TIFF chunk {index} range overflows",
+        code = "fornax::tiff::chunk_range_overflow"
+    )]
     ChunkRangeOverflow {
         /// Index in the row-major chunk list.
         index: usize,
     },
     /// A chunk range extends beyond the source buffer.
+    #[diagnosis(
+        description = "TIFF chunk {index} (offset {offset}, length {byte_count}) is outside source length {source_len}",
+        code = "fornax::tiff::chunk_out_of_bounds"
+    )]
     ChunkOutOfBounds {
         /// Index in the row-major chunk list.
         index: usize,
@@ -776,50 +809,6 @@ pub enum RasterError {
         source_len: usize,
     },
 }
-
-impl fmt::Display for RasterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingTag(tag) => write!(formatter, "{tag} is missing"),
-            Self::InvalidValueType(tag) => {
-                write!(formatter, "{tag} has an invalid unsigned value type")
-            }
-            Self::ValueOutOfRange(tag) => {
-                write!(formatter, "{tag} exceeds the platform address space")
-            }
-            Self::ZeroDimension(tag) => write!(formatter, "{tag} must not be zero"),
-            Self::ChunkListLengthMismatch {
-                offsets,
-                byte_counts,
-            } => write!(
-                formatter,
-                "TIFF chunk offsets and byte counts differ: {offsets} offsets, {byte_counts} byte counts"
-            ),
-            Self::ChunkCountMismatch { expected, found } => {
-                write!(
-                    formatter,
-                    "TIFF raster geometry requires {expected} chunks, found {found}"
-                )
-            }
-            Self::ChunkCountOverflow => formatter.write_str("TIFF chunk count overflows"),
-            Self::ChunkRangeOverflow { index } => {
-                write!(formatter, "TIFF chunk {index} range overflows")
-            }
-            Self::ChunkOutOfBounds {
-                index,
-                offset,
-                byte_count,
-                source_len,
-            } => write!(
-                formatter,
-                "TIFF chunk {index} range {offset}..{} is outside source length {source_len}",
-                offset.saturating_add(*byte_count)
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RasterError {}
 
 /// Failure to resolve a TIFF compression identifier to an available codec.
 ///
@@ -833,11 +822,21 @@ impl std::error::Error for RasterError {}
 ///     Err(TiffCompressionError::UnknownCompression(12_345)),
 /// );
 /// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
 pub enum TiffCompressionError {
     /// The identifier is not registered in the generic TIFF vocabulary.
+    #[diagnosis(
+        description = "unknown TIFF compression {0}",
+        code = "fornax::tiff::unknown_compression"
+    )]
     UnknownCompression(u16),
     /// The identifier has an implemented codec, but its Cargo feature is off.
+    #[diagnosis(
+        description = "TIFF compression {id} requires codec feature {required_feature}",
+        code = "fornax::tiff::feature_disabled",
+        help = "enable the required Cargo feature on fornax-tiff"
+    )]
     FeatureDisabled {
         /// TIFF compression identifier.
         id: u16,
@@ -845,6 +844,10 @@ pub enum TiffCompressionError {
         required_feature: &'static str,
     },
     /// The identifier is known, but Fornax has no codec implementation.
+    #[diagnosis(
+        description = "TIFF compression {id} requires codec feature {required_feature}",
+        code = "fornax::tiff::unsupported_compression"
+    )]
     UnsupportedCompression {
         /// TIFF compression identifier.
         id: u16,
@@ -852,27 +855,6 @@ pub enum TiffCompressionError {
         required_feature: &'static str,
     },
 }
-
-impl fmt::Display for TiffCompressionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownCompression(id) => write!(formatter, "unknown TIFF compression {id}"),
-            Self::FeatureDisabled {
-                id,
-                required_feature,
-            }
-            | Self::UnsupportedCompression {
-                id,
-                required_feature,
-            } => write!(
-                formatter,
-                "TIFF compression {id} requires codec feature {required_feature}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TiffCompressionError {}
 
 /// Resolves TIFF-family compression identifiers to codec algorithms.
 ///

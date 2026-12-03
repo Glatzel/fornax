@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fornax_raw::RawFormat;
-use thiserror::Error;
+use mischief::IDiagnosis;
 
 use crate::{OutputFormat, ResolvedConfig};
 
@@ -16,19 +16,33 @@ pub struct InputJob {
 }
 
 /// Input discovery or output-planning failure.
-#[derive(Debug, Error)]
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
 pub enum DiscoveryError {
-    #[error("input does not exist: {0}")]
+    #[diagnosis(
+        description = "input does not exist: {0:?}",
+        code = "fornax::cli::missing_input_path"
+    )]
     MissingInput(PathBuf),
-    #[error("reading directory {path} failed: {source}")]
+    #[diagnosis(
+        description = "reading directory {path:?} failed",
+        code = "fornax::cli::read_directory"
+    )]
     ReadDirectory {
         path: PathBuf,
-        #[source]
+        #[diagnosis(source(foreign))]
         source: std::io::Error,
     },
-    #[error("input has no supported RAW extension: {0}")]
+    #[diagnosis(
+        description = "input has no supported RAW extension: {0:?}",
+        code = "fornax::cli::unsupported_input"
+    )]
     UnsupportedInput(PathBuf),
-    #[error("multiple inputs map to the same output: {0}")]
+    #[diagnosis(
+        description = "multiple inputs map to the same output: {0:?}",
+        code = "fornax::cli::duplicate_output",
+        help = "use a distinct output directory or avoid colliding input filenames"
+    )]
     DuplicateOutput(PathBuf),
 }
 

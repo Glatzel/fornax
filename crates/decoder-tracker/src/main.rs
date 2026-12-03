@@ -174,19 +174,10 @@ struct RunOneArgs {
     input: PathBuf,
 }
 
-fn main() -> ExitCode {
+fn main() -> mischief::Result<ExitCode> {
     let cli = Cli::parse();
-    if let Err(error) = init_logging(&cli.verbose) {
-        eprintln!("error: {error}");
-        return ExitCode::FAILURE;
-    }
-    match execute(cli) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    init_logging(&cli.verbose).map_err(TrackerError::into_report)?;
+    execute(cli).map_err(TrackerError::into_report)
 }
 
 fn init_logging(verbose: &clap_verbosity_flag::Verbosity<InfoLevel>) -> Result<()> {

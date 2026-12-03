@@ -1,12 +1,12 @@
 //! Typed multi-channel and multi-plane TIFF image types.
 
-use std::fmt;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 
 use fornax_codec::{CodecError, SampleBufferError};
 use fornax_core::{MonoImage, MultiPlaneImage, RgbImage, RgbaImage, UvImage};
+use mischief_api::IDiagnosis;
 
 use crate::raster::{RasterError, TiffCompressionError};
 use crate::writer::{TiffWriteOptions, TiffWriter};
@@ -213,61 +213,34 @@ impl_from_image_for_tiff_image!(f32, F32);
 impl_from_image_for_tiff_image!(f64, F64);
 
 /// Failure during high-level TIFF image reading or writing.
-#[derive(Debug)]
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
 pub enum TiffIoError {
     /// Low-level TIFF container parsing or writing failure.
-    Tiff(TiffError),
+    #[diagnosis(transparent)]
+    Tiff(#[diagnosis(from)] TiffError),
     /// Raster layout validation failure.
-    Raster(RasterError),
+    #[diagnosis(transparent)]
+    Raster(#[diagnosis(from)] RasterError),
     /// Compression identifier resolution failure.
-    Compression(TiffCompressionError),
+    #[diagnosis(transparent)]
+    Compression(#[diagnosis(from)] TiffCompressionError),
     /// Codec decode or encode failure.
-    Codec(CodecError),
+    #[diagnosis(transparent)]
+    Codec(#[diagnosis(from)] CodecError),
     /// File system I/O failure.
-    Io(std::io::Error),
+    #[diagnosis(transparent(foreign))]
+    Io(#[diagnosis(from)] std::io::Error),
     /// Malformed or inconsistent TIFF image metadata.
-    Invalid(Box<str>),
+    #[diagnosis(code = "fornax::tiff::invalid")]
+    Invalid(#[diagnosis(description)] Box<str>),
     /// Recognized TIFF feature outside the supported image IO scope.
-    Unsupported(Box<str>),
-}
-
-impl fmt::Display for TiffIoError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tiff(error) => write!(formatter, "{error}"),
-            Self::Raster(error) => write!(formatter, "{error}"),
-            Self::Compression(error) => write!(formatter, "{error}"),
-            Self::Codec(error) => write!(formatter, "{error}"),
-            Self::Io(error) => write!(formatter, "{error}"),
-            Self::Invalid(detail) | Self::Unsupported(detail) => formatter.write_str(detail),
-        }
-    }
-}
-
-impl std::error::Error for TiffIoError {}
-
-impl From<TiffError> for TiffIoError {
-    fn from(error: TiffError) -> Self { Self::Tiff(error) }
-}
-
-impl From<RasterError> for TiffIoError {
-    fn from(error: RasterError) -> Self { Self::Raster(error) }
-}
-
-impl From<TiffCompressionError> for TiffIoError {
-    fn from(error: TiffCompressionError) -> Self { Self::Compression(error) }
-}
-
-impl From<CodecError> for TiffIoError {
-    fn from(error: CodecError) -> Self { Self::Codec(error) }
+    #[diagnosis(code = "fornax::tiff::unsupported")]
+    Unsupported(#[diagnosis(description)] Box<str>),
 }
 
 impl From<SampleBufferError> for TiffIoError {
     fn from(error: SampleBufferError) -> Self { Self::Codec(error.into()) }
-}
-
-impl From<std::io::Error> for TiffIoError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 pub fn deinterleave_planes<T>(

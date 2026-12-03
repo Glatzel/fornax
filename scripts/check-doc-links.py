@@ -67,6 +67,10 @@ def markdown_anchors(path: Path) -> set[str]:
     return anchors
 
 
+def is_archived(rel_path: Path) -> bool:
+    return len(rel_path.parts) >= 2 and rel_path.parts[0] == "docs" and rel_path.parts[1] == "archive"
+
+
 def check_target(root: Path, source: Path, line: int, value: str, *, repository_rooted: bool = False) -> str | None:
     value = value.strip().strip("<>")
     target_text, _, fragment = value.partition("#")
@@ -78,9 +82,11 @@ def check_target(root: Path, source: Path, line: int, value: str, *, repository_
     if target is None:
         return None
     try:
-        target.relative_to(root)
+        rel_target = target.relative_to(root)
     except ValueError:
         return None
+    if is_archived(rel_target):
+        return f"{source.relative_to(root)}:{line}: forbidden link to archive {value}"
     if not target.exists():
         return f"{source.relative_to(root)}:{line}: missing {value}"
     if fragment and target.suffix == ".md":
@@ -102,6 +108,8 @@ def main() -> int:
 
     for source in repository_files(root):
         if source.suffix not in TEXT_SUFFIXES or not source.is_file():
+            continue
+        if is_archived(source.relative_to(root)):
             continue
         try:
             lines = source.read_text(encoding="utf-8").splitlines()

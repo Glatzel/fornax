@@ -1,6 +1,6 @@
 use fornax_core::MonoImage;
 use image::ImageBuffer;
-use thiserror::Error;
+use mischief_api::IDiagnosis;
 
 /// A single-band buffer of raw codec samples.
 ///
@@ -286,11 +286,15 @@ impl SampleBuffer {
 /// let error = SampleBuffer::from_u8(2, 2, vec![1, 2, 3]).unwrap_err();
 /// assert!(error.to_string().contains("requires 4"));
 /// ```
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
 #[non_exhaustive]
 pub enum SampleBufferError {
     /// The sample count for the requested dimensions does not fit `usize`.
-    #[error("sample count for {width}x{height} overflows usize")]
+    #[diagnosis(
+        description = "sample count for {width}x{height} overflows usize",
+        code = "fornax::codec::sample_count_overflow"
+    )]
     SampleCountOverflow {
         /// Requested image width.
         width: u32,
@@ -298,7 +302,10 @@ pub enum SampleBufferError {
         height: u32,
     },
     /// The number of provided samples does not match the dimensions.
-    #[error("sample buffer has {actual} samples; {width}x{height} requires {expected} samples")]
+    #[diagnosis(
+        description = "sample buffer has {actual} samples; {width}x{height} requires {expected} samples",
+        code = "fornax::codec::sample_count_mismatch"
+    )]
     SampleCountMismatch {
         /// Requested image width.
         width: u32,
@@ -310,7 +317,10 @@ pub enum SampleBufferError {
         actual: usize,
     },
     /// The requested dimensions cannot form an image buffer.
-    #[error("image dimensions {width}x{height} are invalid")]
+    #[diagnosis(
+        description = "image dimensions {width}x{height} are invalid",
+        code = "fornax::codec::invalid_dimensions"
+    )]
     InvalidDimensions {
         /// Requested image width.
         width: u32,

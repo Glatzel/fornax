@@ -5,8 +5,8 @@ use clap::{Parser, ValueEnum};
 use clap_verbosity_flag::InfoLevel;
 use fornax_raw::demosaic::Demosaic;
 use fornax_raw::dng::writer::DngWriterCompression;
+use mischief::IDiagnosis;
 use serde::Deserialize;
-use thiserror::Error;
 
 /// Command-line arguments for the Fornax converter.
 #[derive(Debug, Parser)]
@@ -143,30 +143,69 @@ pub struct ResolvedConfig {
     pub zstd_level: i32,
 }
 
+/// Underlying configuration syntax or UTF-8 decoding failure.
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
+pub enum ConfigParseError {
+    #[diagnosis(transparent(foreign))]
+    Utf8(#[diagnosis(from)] std::str::Utf8Error),
+    #[diagnosis(transparent(foreign))]
+    Toml(#[diagnosis(from)] toml::de::Error),
+    #[diagnosis(transparent(foreign))]
+    Json(#[diagnosis(from)] serde_json::Error),
+}
+
 /// Configuration loading or resolution failure.
-#[derive(Debug, Error)]
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
 pub enum ConfigError {
-    #[error("reading configuration {path} failed: {source}")]
+    #[diagnosis(
+        description = "reading configuration {path:?} failed",
+        code = "fornax::cli::config_read"
+    )]
     Read {
         path: PathBuf,
-        #[source]
+        #[diagnosis(source(foreign))]
         source: std::io::Error,
     },
-    #[error("configuration {path} must use a .toml or .json extension")]
+    #[diagnosis(
+        description = "configuration {path:?} must use a .toml or .json extension",
+        code = "fornax::cli::config_unsupported",
+        help = "use a .toml or .json configuration file"
+    )]
     Unsupported { path: PathBuf },
-    #[error("parsing configuration {path} failed: {source}")]
+    #[diagnosis(
+        description = "parsing configuration {path:?} failed",
+        code = "fornax::cli::config_parse"
+    )]
     Parse {
         path: PathBuf,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        #[diagnosis(source)]
+        source: ConfigParseError,
     },
-    #[error("at least one input file or directory is required")]
+    #[diagnosis(
+        description = "at least one input file or directory is required",
+        code = "fornax::cli::missing_input",
+        help = "pass at least one RAW file or directory or set `inputs` in the config file"
+    )]
     MissingInput,
-    #[error("jobs must be greater than zero")]
+    #[diagnosis(
+        description = "jobs must be greater than zero",
+        code = "fornax::cli::zero_jobs",
+        help = "set --jobs to 1 or greater"
+    )]
     ZeroJobs,
-    #[error("JPEG quality must be within 1..=100")]
+    #[diagnosis(
+        description = "JPEG quality must be within 1..=100",
+        code = "fornax::cli::invalid_jpeg_quality",
+        help = "set --jpeg-quality between 1 and 100"
+    )]
     InvalidJpegQuality,
-    #[error("unknown demosaic algorithm {0:?}")]
+    #[diagnosis(
+        description = "unknown demosaic algorithm {0:?}",
+        code = "fornax::cli::unknown_demosaic",
+        help = "supported algorithms: linear, ppg, rcd, lmmse, amaze, dht, vng, vng4"
+    )]
     UnknownDemosaic(String),
 }
 
@@ -181,17 +220,17 @@ pub fn load_config(path: &Path) -> Result<FileConfigView, ConfigError> {
         Some("toml") => {
             let text = std::str::from_utf8(&bytes).map_err(|source| ConfigError::Parse {
                 path: path.to_owned(),
-                source: Box::new(source),
+                source: source.into(),
             })?;
             toml::from_str::<FileConfig>(text).map_err(|source| ConfigError::Parse {
                 path: path.to_owned(),
-                source: Box::new(source),
+                source: source.into(),
             })?
         }
         Some("json") => {
             serde_json::from_slice::<FileConfig>(&bytes).map_err(|source| ConfigError::Parse {
                 path: path.to_owned(),
-                source: Box::new(source),
+                source: source.into(),
             })?
         }
         _ => {

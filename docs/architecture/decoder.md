@@ -1,364 +1,102 @@
 # Decoder Architecture
 
-This document explains decoder dispatch, shared interfaces, and per-format data flow.
+This document explains decoder dispatch, shared interfaces, per-format data flow, and validation contracts.
 
-## Status
+## Dispatch and adapters
 
-The default production decoder is the pure-Rust implementation in
-`fornax-raw`. It dispatches DNG containers to the crate's `dng` module and vendor
-containers to its unconditional `canon`, `sony`, `nikon`, `fujifilm`,
-`hasselblad`, `panasonic`, and `phase_one` modules. The same crate owns the
-shared decoder protocol and pipeline types.
+The production decoder is pure-Rust `fornax_raw::Decoder`, dispatching DNG to
+`fornax_raw::dng` and vendor containers to unconditional `canon`, `sony`,
+`nikon`, `fujifilm`, `hasselblad`, `panasonic`, and `phase_one` modules. There
+are no per-format Cargo features.
 
-Rawler and Adobe DNG Converter adapters are also workspace crates:
+- `fornax_raw::decoder::dnc::DncDecoder` (Windows/macOS only) invokes Adobe DNG
+  Converter and decodes the resulting DNG.
+- Rawler and FlashRaw adapters live only in `crates/fornax-raw/benches/` and
+  dev-only comparison paths.
 
-- `fornax-decoder-rawler` exposes Rawler-decoded samples and metadata through
-  `IDecoder`.
-- `fornax-decoder-dnc` converts a non-DNG input with Adobe DNG Converter, then
-  delegates to the Rawler decoder.
+## Format support matrix
 
-The active preprocess/demosaic handoff remains conventional 2x2 RGB Bayer-only.
-The decoder adapters may retain broader format information until the handoff,
-but unsupported CFA layouts must return typed errors instead of producing
-pipeline input.
-
-## Format order
-
-| Tier | Order | Format plan | Current state |
-| --- | ---: | --- | --- |
-| 0 | 1 | [DNG](../reference/decoders/reference/dng-decoder.md) | Default decoder implemented |
-| 1 | 2 | [Canon CR3](../reference/decoders/reference/canon-crx.md) | Implemented for audited lossless CRX; C-RAW rejected |
-| 1 | 3 | [Sony ARW](../reference/decoders/reference/sony-arw.md) | Implemented for uncompressed, ARW1, ARW2, ARW6, and tiled LJPEG |
-| 1 | 4 | [Nikon NEF](../reference/decoders/reference/nikon-nef.md) | Implemented for standard uncompressed/packed and mode-3 Huffman |
-| 2 | 5 | [Fujifilm RAF](../reference/decoders/reference/fuji-raf.md) | Implemented for uncompressed and block-lossless Bayer/X-Trans |
-| 2 | 6 | [Hasselblad 3FR](../reference/decoders/reference/hasselblad-3fr.md) | Implemented for accepted uncompressed and predictor-8 samples |
-| 2 | 7 | [Panasonic RW2](../reference/decoders/reference/panasonic-rw2.md) | Implemented for single-shot V4/V5/V6/V8 and stamped 12-bit Bayer |
-| 2 | 8 | [Phase One IIQ](../reference/decoders/reference/phase-one-iiq.md) | Implemented for modes 0, 3, 5, 6, and 8 |
-| 3 | 9 | [Other formats](../reference/decoders/reference/other-formats.md) | Planned |
-
-Rawler may decode some of these formats as an alternate development or
-application decoder. That does not make the format a committed native decoder
-or expand the conventional Bayer pipeline boundary.
-
-## Pipeline interfaces
-
-The decoder boundary is:
-
-```rust
-pub trait IDecoder<I, T> {
-    type Metadata;
-
-    fn decode(input: I) -> Result<Self, DecodeError>;
-    fn raw_mosaic(&self) -> Result<RawMosaic, DecodeError>;
-    fn cropped_mosaic(&self) -> Result<CroppedMosaic<T>, DecodeError>;
-    fn dng_metadata(&self) -> Result<Self::Metadata, DecodeError>;
-    fn process_metadata(&self) -> Result<ProcessMetadata<T>, DecodeError>;
-}
-```
-
-`decode` owns input and parser state in the returned decoder value. The four
-accessors let callers request storage-native samples, type-converted active
-mosaic input, preserved DNG tags, or normalized process metadata without
-exposing decoder internals.
-
-`cropped_mosaic<T>` converts `RawMosaic` samples to `T` and crops to
-`ProcessMetadata::active_area`. The returned `CroppedMosaic<T>` feeds
-`IPreprocessor<T>`, which returns `NormalizedMosaic<T>`. A decoder must reject
-non-2x2 CFA layouts before constructing active pipeline input.
+| Tier | Format | Reference | Current state |
+| --- | --- | --- | --- |
+| 0 | DNG | [dng-decoder.md](../reference/decoders/reference/dng-decoder.md) | Default decoder implemented |
+| 1 | Canon CR3/CRM | [canon-crx.md](../reference/decoders/reference/canon-crx.md) | Audited lossless CRX; C-RAW rejected |
+| 1 | Sony ARW/NRW | [sony-arw.md](../reference/decoders/reference/sony-arw.md) | Uncompressed, ARW1, ARW2, ARW6, tiled LJPEG |
+| 1 | Nikon NEF | [nikon-nef.md](../reference/decoders/reference/nikon-nef.md) | Uncompressed/packed/striped and mode-3 Huffman |
+| 2 | Fujifilm RAF | [fuji-raf.md](../reference/decoders/reference/fuji-raf.md) | Uncompressed and block-lossless Bayer/X-Trans |
+| 2 | Hasselblad 3FR | [hasselblad-3fr.md](../reference/decoders/reference/hasselblad-3fr.md) | 16-bit LE words and predictor-8 LJPEG |
+| 2 | Panasonic RW2 | [panasonic-rw2.md](../reference/decoders/reference/panasonic-rw2.md) | Single-shot V4/V5/V6/V8 and stamped 12-bit |
+| 2 | Phase One IIQ | [phase-one-iiq.md](../reference/decoders/reference/phase-one-iiq.md) | Modes 0, 3, 5, 6, and 8 |
+| 3 | Other formats | [other-formats.md](../reference/decoders/reference/other-formats.md) | Unsupported-format policy |
 
 ## Module responsibilities
 
-| Crate/module | Responsibility |
+| Crate / module | Responsibility |
 | --- | --- |
-| `fornax-raw/src/protocol.rs` | `IDecoder` and cross-stage processor traits |
-| `fornax-raw/src/primitive.rs` | `RawMosaic`, `CroppedMosaic`, `NormalizedMosaic`, and image aliases |
-| `fornax-raw/src/metadata.rs` | `ProcessMetadata<T>` and `Levels<T>` |
-| `fornax-bmff/src` | Bounded ISO-BMFF boxes, FullBoxes, UUID payloads, and sample tables |
-| `fornax-tiff/src` | TIFF tags, typed field constants, values, directories, checked parsing, and classic-TIFF writing |
-| `fornax-codec/src` | Format-neutral requests, sample buffers, chunk assembly, predictors, Huffman and byte-order support, `ICodecDecode`/`ICodecEncode`, and generic codecs |
-| `fornax-raw/src/dng/metadata.rs` | DNG-only `DngTag` values and deterministic JSON over `Directory` |
-| `fornax-raw/src/dng/constants.rs` | DNG-owned compression and photometric interpretation values |
-| `fornax-raw/src/decoder/sony` | Sony TIFF selection, private metadata, ARW codec ownership, CFA layout mapping, and DNG metadata mapping |
-| `fornax-raw/src/decoder/canon` | Canon BMFF/track selection, CMT/CTMD metadata, CMP1/IAD1 geometry, CRX codec ownership, and CFA types |
-| `fornax-raw/src/decoder/nikon` | Nikon TIFF selection, type-2 maker notes, packed/word/striped/Huffman codec ownership, metadata mapping, and Bayer handoff |
-| `fornax-raw/src/decoder/fujifilm` | RAF pointer/tag parsing, Fuji IFD selection, packed/lossless and CFA-layout codec ownership, metadata mapping, and Bayer-only handoff |
-| `fornax-raw/src/decoder/hasselblad` | 3FR TIFF/SubIFD selection, camera profiles, uncompressed and predictor-8 decoding, metadata mapping, and Bayer handoff |
-| `fornax-raw/src/decoder/phase_one` | Phase One private-IFD parsing, IIQ codec ownership, sensor correction, metadata mapping, and Bayer handoff |
-| `fornax-raw/src/decoder/panasonic` | Panasonic TIFF layout selection, V4-V8 and stamped codec ownership, V8 tables, metadata mapping, DNG round-trip, and Bayer handoff |
-| `fornax-raw/src/decoder/mod.rs` | Default DNG and unconditional vendor dispatch and `IDecoder` implementation |
-| `fornax-decoder-dnc/src/wrapper.rs` | Adobe DNG Converter invocation and Rawler delegation |
-| `fornax-decoder-rawler/src/lib.rs` | Rawler decoding and metadata adaptation |
-| `fornax-raw/src/dng/dng_decoder/mod.rs` | Raw IFD selection, DNG-to-codec request mapping, transforms, and active crop |
-| `fornax-raw/src/dng/dng_decoder/process_metadata.rs` | DNG geometry, levels, CFA, and white-balance conversion |
-| `fornax-raw/src/dng/writer.rs` through `fornax_raw::writer` | Uncompressed and lossless DNG generation |
-| `crates/fornax-raw/benches/decoder.rs` | Golden-corpus decoder-method benchmarks for default, Rawler, and FlashRaw adapters |
-| `decoder-tracker/src` | Manual raw.pixls.us manifest, isolated decoder runs, shard merge, and baseline diff |
+| `fornax-raw/src/protocol.rs` | `IDecoder`, `IDecoderEncoding`, `IPreprocessor`, `IPostProcessor` |
+| `fornax-raw/src/primitive.rs` | `RawMosaic`, `CroppedMosaic`, `NormalizedMosaic`, image aliases |
+| `fornax-raw/src/metadata.rs` | `ProcessMetadata`, `Levels`, `ColorCalibration` |
+| `fornax-bmff` | Bounded ISO-BMFF boxes, FullBoxes, UUID payloads, sample tables |
+| `fornax-tiff` | TIFF tags/values/directories, checked parsing, classic-TIFF writer |
+| `fornax-codec` | `DecodeRequest`/`EncodeRequest`, `SampleBuffer`, generic codecs |
+| `fornax-raw/src/dng/` | `DngTag`, `constants` (`34892`/`52546`), DNG decoder, `DngWriter` |
+| `fornax-raw/src/decoder/{sony,canon,nikon,fujifilm,hasselblad,phase_one,panasonic}` | Vendor container parsing, private metadata, local `ICodecDecode`, DNG/Bayer mapping |
+| `fornax-raw/src/decoder/mod.rs` | `Decoder` dispatch and `IDecoder` / `IDecoderDng` impls |
 
-`fornax-codec` keeps only format-neutral codec features. Vendor stream
-implementations live in `fornax-raw` submodules and implement the
-private `ICodecDecode` codec values there. `fornax-raw` exposes
-`sony`, `canon`, `nikon`, `fujifilm`, `hasselblad`, `panasonic`, and
-`phase_one` unconditionally. There are no per-format features, and DNG remains
-part of the same always-available decoder.
+## Per-format contracts
 
-## DNG data flow
+- **DNG:** Classic/BigTIFF -> full-res CFA/`LinearRaw` IFD -> Rayon strip/tile
+  decode (uncompressed, LJPEG-92, Deflate, lossy JPEG, JXL `52546`/`50002`) ->
+  storage transforms + `OpcodeList1` + linearization -> `RawMosaic`.
+  `OpcodeList2`/`3`, multi-channel `LinearRaw` (`1`/`7`/`34892`), 3-comp lossy
+  JPEG, and multi-comp LJPEG tiles return typed errors. `ProcessMetadata.active_area`
+  is full-frame; `BayerPattern` is relative to cropped mosaic; `default_crop` is
+  advisory relative to active area.
+- **Sony ARW/NRW:** Classic/BigTIFF -> full-res CFA IFD -> decrypted
+  `DNGPrivateData` -> uncompressed 12-bit packed / 14/16-bit words, ARW1, ARW2,
+  ARW6, or tiled/4-comp LJPEG (unpacked into 2 Bayer rows/JPEG row). Reduced-res
+  YCbCr/`LinearRaw`, multi-sample ARQ, and non-Bayer CFAs return typed errors.
+- **Fujifilm RAF:** Header pointers -> type-less RAF tags + Fuji IFD -> packed
+  12-bit, 14/16-bit words, or Fuji 12/14/16-bit block-lossless. GFX Bayer uses
+  explicit profiles; 36-plane X-Trans works through `raw_mosaic` and DNG export
+  but is rejected at `process_metadata`/`cropped_mosaic`. Lossy RAF, SuperCCD,
+  and FinePix DBP are rejected.
+- **Hasselblad 3FR:** Classic LE TIFF -> root previews + CFA SubIFD -> 16-bit LE
+  words (compression 1) or predictor-8 LJPEG (compression 7: 2 Huffman lengths/pair,
+  per-row reset, `MSB32` 4-byte order, class-16 payload). Compression-7 strip
+  byte counts are unreliable and do not bound payloads; checked strip offsets do.
+  Explicit RGGB profiles (X1D/X1D II border removal); FFF, multi-shot, and tiled
+  inputs are rejected.
+- **Canon CR3/CRM:** ISO-BMFF (`crx` brand; extension picks `Cr3`/`Crm`) -> CCTP
+  first CRAW track -> CMT1-4 TIFF metadata + CMP1/IAD1 + CTMD ColorData ->
+  lossless CRX (`RawMosaic::U16`). Pinned scope: CMP1 `0x0100`, 4 planes, encoding
+  type 0, 0 transform levels, MDAT header `0x70`. IAD1 inclusive endpoints
+  converted once; valid crop outside active area expands active area. C-RAW and
+  non-2x2 layouts are rejected.
+- **Phase One / Leaf IIQ:** Classic TIFF + private header at offset 8 -> maker-note
+  IFD -> per-row IIQ modes `0`, `3`, `5`, `6`, `8` -> split black, curve,
+  quadrant, bad-column, and flat-field correction -> `RawMosaic::U16` with
+  `BlackLevel=0`, `WhiteLevel=65535`. Legacy Raw1/Raw2, `.MOS`, `.TIF`, and
+  unknown profiles are rejected.
+- **Panasonic RW2:** Classic TIFF magic 85 -> `RawDataOffset` IFD (fallback
+  `StripOffsets`) -> single-shot V4/V5/V6/V8 or stamped 12-bit. Exclusive
+  right/bottom crop/border coords, active-frame CFA shift, V4 black offset.
+  Multi-shot, high-res, V7, and unknown CFAs are rejected before decode.
 
-```text
-DNG bytes
-  -> TIFF directories
-  -> full-resolution CFA/LinearRaw IFD
-  -> typed root + raw metadata
-  -> strip/tile sample decode
-  -> RawMosaic
-  -> CroppedMosaic<T>
-  -> ProcessMetadata<T>
-  -> Preprocessor
-```
+## Metadata, validation, and writer
 
-`ProcessMetadata.active_area` is relative to the full frame. The Bayer pattern
-in process metadata is relative to the cropped mosaic, so callers do not shift
-the pattern again. `default_crop` remains relative to the active area and is
-not applied automatically.
+- `fornax_tiff::Directory` (`BTreeMap<Tag, Value>`) preserves field types and
+  unknown tags. Validation checks overflow/bounds, full-res selection,
+  `ActiveArea`/`DefaultCrop`, black-level repeat shape, and 2x2 RGB Bayer
+  conversion before preprocessing.
+- `DngWriter` writes classic-TIFF uncompressed single-strip or lossless 256x256
+  tiled (`LJPEG-92` for U8/U16, Deflate for U32/F32, `Zstd { level }` with
+  `zstd` feature). Consumed frontend tags are omitted; outputs are regenerated,
+  not byte-identical.
 
-## Sony ARW/NRW data flow
+## References, licensing, and testing
 
-```text
-ARW/NRW bytes
-  -> TIFF directories
-  -> full-resolution CFA IFD
-  -> decrypted Sony private IFD
-  -> Sony compression decode
-  -> RawMosaic
-  -> mapped DNG directory + process metadata
-  -> CroppedMosaic<T>
-```
-
-The accepted bitstream families are uncompressed 12-bit packed and 14/16-bit
-word samples, ARW1, ARW2, ARW6, and single-component tiled LJPEG. Sony's
-four-component LJPEG layout is transformed into its two Bayer output rows.
-Reduced-resolution YCbCr/`LinearRaw`, multi-sample ARQ, unknown compression,
-and non-Bayer CFA layouts remain outside the Bayer handoff.
-
-## Fujifilm RAF data flow
-
-```text
-RAF bytes
-  -> header pointer blocks
-  -> type-less RAF tag table
-  -> embedded Fuji TIFF/IFD
-  -> full-resolution Bayer/X-Trans CFA
-  -> packed, word, or Fujifilm-lossless decode
-  -> RawMosaic
-  -> mapped DNG directory
-  -> CroppedMosaic<T> for 2x2 Bayer only
-```
-
-Uncompressed 12-bit packed and 14/16-bit word storage are supported alongside
-Fujifilm 12/14/16-bit block-lossless compression. Explicit GFX profiles supply
-2x2 RGGB and active-area borders. X-Trans is derived from the 36-plane RAF tag
-and remains available through raw mosaic and DNG export. Its process metadata
-and cropped mosaic accessors return a typed unsupported-CFA error.
-
-Lossy block compression, SuperCCD rotation/staggering, FinePix DBP, unknown
-Bayer models, and unknown compression families remain outside the implemented
-tier.
-
-## Hasselblad 3FR data flow
-
-```text
-3FR bytes
-  -> classic little-endian TIFF
-  -> root previews and full-resolution CFA SubIFD
-  -> explicit camera profile when CFA tags are absent
-  -> uncompressed words or predictor-8 lossless JPEG
-  -> RawMosaic
-  -> mapped DNG directory
-  -> CroppedMosaic<T> for 2x2 Bayer only
-```
-
-Compression 1 requires exact little-endian 16-bit word storage. Compression 7
-uses two leading Huffman lengths per pixel pair, two attached differences,
-per-row predictor resets, the 3FR `MSB32` four-byte order, and class-16 payload
-consumption. Compression-7 strip byte counts are recorded inconsistently in
-accepted files and therefore do not bound the payload; the checked strip offset
-does.
-
-Accepted camera models use explicit RGGB profiles. X1D and X1D II remove
-inactive sensor borders. FFF, merged/multi-shot, tiled, unknown tagless models,
-and unknown compression families remain outside the implemented tier.
-
-## Canon CR3/CRM data flow
-
-```text
-CR3/CRM bytes
-  -> ISO-BMFF boxes and CRX brand validation
-  -> CCTP-selected CRAW track and sample tables
-  -> CMT1-CMT4 TIFF metadata
-  -> CMP1/IAD1 geometry and CFA
-  -> CTMD ColorData
-  -> lossless CRX entropy decode and plane placement
-  -> RawMosaic::U16
-  -> CroppedMosaic<T>
-```
-
-The first raw sample is selected. Preview, JPEG, HEIF, and auxiliary tracks are
-never selected. The accepted CRX scope is pinned by CMP1 version `0x0100`,
-four planes, encoding type zero, zero transform levels, and MDAT header size
-`0x70`; every other combination is typed unsupported. IAD1 inclusive endpoints
-are converted once, CMP1 overshoot is clamped, and a valid crop outside the
-active area becomes the active area.
-
-## Phase One/Leaf IIQ data flow
-
-```text
-IIQ bytes
-  -> classic TIFF directories
-  -> private header at offset 8
-  -> private maker-note IFD and relative offsets
-  -> per-row IIQ codec chunks
-  -> RawMosaic U16
-  -> black, curve, quadrant, defect, and flat-field correction
-  -> mapped DNG directory and ProcessMetadata
-  -> CroppedMosaic<T>
-```
-
-Modes 0, 3, 5, 6, and 8 are accepted. Corrected samples export black level zero
-and white level 65535. Explicit profiles cover the conventional 2x2 Phase One
-and Leaf models in the pinned corpus. Legacy modes and unknown profiles remain
-typed unsupported paths.
-## Panasonic RW2 data flow
-
-```text
-RW2 bytes
-  -> classic TIFF magic 85 directories
-  -> first primary RawDataOffset IFD, else StripOffsets
-  -> raw-format/compression validation
-  -> V4/V5/V6/V8 or stamped 12-bit decode
-  -> RawMosaic
-  -> mapped DNG directory + active-area process metadata
-  -> CroppedMosaic<T>
-```
-
-Single-shot 2x2 Bayer V4, V5, V6, and V8 layouts are supported. Border and
-crop coordinates are exclusive at right/bottom, CFA is shifted into the active
-reference frame, and the V4 black offset is applied before DNG metadata
-conversion. Multi-shot markers, high-resolution composites, V7, unknown
-versions/compression, and unknown CFAs return typed unsupported errors before
-sample decoding. See the
-[Panasonic reference note](../reference/decoders/reference/panasonic-rw2.md).
-
-## Metadata and validation
-
-The DNG decoder preserves supported values in a `fornax_tiff::Directory`, the
-ordered `BTreeMap<Tag, Value>` that retains each TIFF field type. `TiffTag`
-names TIFF 6.0 and TIFF/EP fields, `DngTag` names DNG-only fields, and
-`fornax_raw::dng::constants` owns DNG-specific field values; all convert to or index
-the dynamic `Tag`/numeric domains without narrowing unknown IDs. Unknown
-well-formed tags remain in the map. The Rawler adapter synthesizes and forwards
-the same directory model.
-
-Validation covers:
-
-- TIFF offsets, counts, dimensions, and allocation-size arithmetic;
-- raw IFD geometry and full-resolution selection;
-- `ActiveArea` and default-crop bounds;
-- black-level repeat shape and level values;
-- `CFARepeatPatternDim`, `CFAPlaneColor`, `CFALayout`, and `CFAPattern`;
-- conventional 2x2 RGB Bayer conversion.
-
-X-Trans metadata preserves a 6x6 `CFARepeatPatternDim` and all 36
-`CFAPattern` entries through raw decoding and DNG writing. The RAF handoff
-rejects that layout before preprocessing rather than reducing it to Bayer.
-
-Unsupported sample layouts and malformed metadata return typed decode errors
-rather than panics. Unknown compression identifiers are invalid input, while a
-recognized codec can still reject an unsupported payload layout.
-
-Self-assigned TIFF JPEG XL identifier `50002` and DNG 1.7 identifier `52546`
-map to the single-channel JPEG XL decoder. Three-sample `LinearRaw` payloads,
-including compression `1`, `7`, and `34892` examples in the corpus, are
-rejected before codec dispatch because the raw mosaic contract accepts one
-sample per pixel.
-
-## Alternates and tooling
-
-`RawlerDecoder<T>` requires a conventional RGB 2x2 CFA before returning
-`cropped_mosaic`, but exposes its decoded raw mosaic and process metadata
-through the shared trait. Its `dng_metadata` accessor returns the typed tag map
-available from Rawler; it is not a claim that every original container tag was
-preserved.
-
-`DncDecoder<T>` invokes the platform Adobe DNG Converter, then delegates all
-decoder accessors to `RawlerDecoder<T>`. The facade exports DNC only on Windows
-and macOS; tests and documentation must not make the DNC path a requirement on
-other platforms or on machines without that executable.
-
-`fornax-raw` compiles one benchmark target covering `decode`, `raw_mosaic`,
-and `cropped_mosaic` for the default decoder and benchmark-only Rawler and
-FlashRaw adapters across the manually curated tier-0/1 performance manifest.
-Fornax metadata accessors
-remain diagnostic-only. It is separate from the preprocessor and demosaic
-benchmarks in their stage crates.
-
-## Writer behavior
-
-- `DngWriterCompression::Uncompressed` regenerates a classic-TIFF single-strip CFA
-  DNG from current `RawMosaic` samples and a `Directory`.
-- `DngWriterCompression::Lossless` writes 256x256 tiled JPEG-92 for U8/U16
-  mosaics and tiled lossless Deflate for U32/F32 mosaics.
-- `DngWriterCompression::Zstd { level }` carries its own compression level and
-  uses pure-Rust `structured-zstd` when the `zstd` feature is enabled.
-- Structural and chunk-layout tags are regenerated; consumed frontend tags are
-  omitted so they are not applied twice.
-- `TiffDirectory` in `fornax-tiff` owns shared entry accumulation and writer
-  finalization; DNG code owns which structural fields to emit and omit.
-- The writer does not silently change sample types, levels, or CFA tags.
-- Output remains regenerated rather than byte-identical because the public
-  model does not own the source container or auxiliary directories.
-
-## References and licensing
-
-The Adobe DNG 1.7.1.0 specification and TIFF 6.0 are the primary sources.
-Pinned `external/dnglab`/Rawler and `external/libraw` checkouts are behavioral
-references.
-
-- dnglab/Rawler: LGPL-2.1. Do not copy or adapt encoded source without a
-  deliberate licence review.
-- LibRaw: LGPL-2.1 or CDDL-1.0. It remains a research reference unless a
-  licensed production integration is explicitly accepted.
-- darktable and RawTherapee retain their own GPL terms and remain isolated
-  research references.
-
-## Testing
-
-Unit tests cover TIFF read-overflow checks, private-IFD offset correction,
-lossless-JPEG component decoding, Sony packing and row transforms, Fujifilm
-packed/block-lossless decoding, Hasselblad predictor-8 ordering and bit order,
-Rawler tag conversion, and DNC argument construction. Benchmark changes should
-at minimum compile with
-`cargo bench -p fornax-raw --no-run`. Fixture-backed DNG, Sony, Nikon,
-Fujifilm, Hasselblad, Rawler, and DNC checks depend on the ignored external RAW
-fixtures and platform tools available in the development environment.
-
-`decoder-tracker` holds the manual full-corpus regression workflow. The
-raw.pixls.us submodule is checked out as pointer metadata only; selected LFS
-payloads remain transient, and only text manifests, baselines, and metadata are
-committed.
-
-## Migration
-
-The decoder migration is complete for the current DNG, Sony ARW/NRW, Nikon NEF,
-Fujifilm RAF, and Hasselblad 3FR stages:
-
-1. `fornax_raw::Decoder` is the default pure-Rust DNG, Sony ARW/NRW,
-   Canon CR3/CRM, Nikon NEF, Fujifilm RAF, Hasselblad 3FR, Panasonic RW2, and
-   Phase One/Leaf IIQ facade.
-2. Rawler and Adobe DNG Converter adapters are separate workspace crates.
-3. `fornax-raw` owns the shared interfaces, types, and decoder implementations.
-4. `fornax-raw` owns decoder benchmarks.
-5. LibRaw, darktable, and RawTherapee remain comparison-only references.
-6. `fornax-py` remains excluded from the workspace pending its API redesign.
-
-Future format work must preserve the decoder trait and the conventional 2x2
-Bayer handoff unless a separately approved architecture change broadens the
-pipeline boundary.
+- Primary specs: Adobe DNG 1.7.1.0, TIFF 6.0.
+- `dnglab`/Rawler (LGPL-2.1), LibRaw (LGPL-2.1 / CDDL-1.0), darktable/RawTherapee
+  (GPL) are behavioral references only; never copy incompatible source.
+- Run `cargo test --workspace --all-features` and `cargo bench -p fornax-raw --no-run`
+  for decoder/benchmark changes. Full corpus validation lives in `decoder-tracker`.

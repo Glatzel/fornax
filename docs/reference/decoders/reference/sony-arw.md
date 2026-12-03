@@ -154,4 +154,4 @@ generic LJPEG path, then reshapes the four-component result into two Bayer
 rows. A direct four-component row kernel should keep register-resident
 predictors and write those two output rows without the generic result buffer,
 the second tile buffer, or the reshape pass. This is portable scalar work;
-the archived ARW profile evidence does not justify requiring SIMD.
+existing ARW profile evidence does not justify requiring SIMD.

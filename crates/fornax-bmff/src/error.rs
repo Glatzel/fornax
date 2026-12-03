@@ -1,12 +1,19 @@
-use thiserror::Error;
+use mischief_api::IDiagnosis;
 
 /// A bounded BMFF parsing failure.
-#[derive(Debug, Error)]
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
 pub enum BmffError {
     /// The byte stream or box layout is malformed.
-    #[error("invalid BMFF input: {0}")]
+    #[diagnosis(
+        description = "invalid BMFF input: {0}",
+        code = "fornax::bmff::invalid_input"
+    )]
     InvalidInput(Box<str>),
     /// A configured parser limit was exceeded.
-    #[error("BMFF limit exceeded: {0}")]
+    #[diagnosis(
+        description = "BMFF limit exceeded: {0}",
+        code = "fornax::bmff::limit_exceeded"
+    )]
     LimitExceeded(Box<str>),
 }
