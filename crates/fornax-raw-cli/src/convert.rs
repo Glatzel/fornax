@@ -12,7 +12,7 @@ use fornax_raw::protocol::{IDecoder, IPostProcessor, IPreprocessor};
 use fornax_raw::{RawError, RawFormat, RgbImage};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-use mischief::IDiagnosis;
+use mischief::{IDiagnosis, Severity};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
 
@@ -68,18 +68,117 @@ impl fmt::Display for ConversionOutcome {
 }
 
 /// Top-level CLI failure before per-file outcomes are available.
-#[derive(Debug, IDiagnosis)]
-#[diagnosis(display, error)]
+#[derive(Debug)]
 pub enum CliError {
-    #[diagnosis(transparent)]
-    Config(#[diagnosis(from)] crate::ConfigError),
-    #[diagnosis(transparent)]
-    Discovery(#[diagnosis(from)] DiscoveryError),
-    #[diagnosis(
-        description = "creating worker pool failed: {0}",
-        code = "fornax::cli::worker_pool"
-    )]
+    Config(crate::ConfigError),
+    Discovery(DiscoveryError),
     WorkerPool(String),
+}
+
+impl CliError {
+    /// Converts this error into a mischief report, preserving nested foreign
+    /// sources.
+    pub fn into_report(self) -> mischief::Report {
+        match self {
+            Self::Config(error) => error.into_report(),
+            Self::Discovery(error) => error.into_report(),
+            Self::WorkerPool(message) => mischief::Report::new(
+                mischief::MischiefError::builder(format!("creating worker pool failed: {message}"))
+                    .code("fornax::cli::worker_pool")
+                    .build(),
+            ),
+        }
+    }
+}
+
+impl From<crate::ConfigError> for CliError {
+    fn from(value: crate::ConfigError) -> Self { Self::Config(value) }
+}
+
+impl From<DiscoveryError> for CliError {
+    fn from(value: DiscoveryError) -> Self { Self::Discovery(value) }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => fmt::Display::fmt(error, formatter),
+            Self::Discovery(error) => fmt::Display::fmt(error, formatter),
+            Self::WorkerPool(message) => {
+                write!(formatter, "creating worker pool failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => std::error::Error::source(error),
+            Self::Discovery(error) => std::error::Error::source(error),
+            Self::WorkerPool(_) => None,
+        }
+    }
+}
+
+impl IDiagnosis for CliError {
+    fn description(&self) -> &str {
+        match self {
+            Self::Config(error) => error.description(),
+            Self::Discovery(error) => error.description(),
+            Self::WorkerPool(_) => "creating worker pool failed: {0}",
+        }
+    }
+
+    fn fmt_description(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => error.fmt_description(formatter),
+            Self::Discovery(error) => error.fmt_description(formatter),
+            Self::WorkerPool(message) => {
+                write!(formatter, "creating worker pool failed: {message}")
+            }
+        }
+    }
+
+    fn source(&self) -> Option<&dyn IDiagnosis> {
+        match self {
+            Self::Config(error) => IDiagnosis::source(error),
+            Self::Discovery(error) => IDiagnosis::source(error),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.code(),
+            Self::Discovery(error) => error.code(),
+            Self::WorkerPool(_) => Some("fornax::cli::worker_pool"),
+        }
+    }
+
+    fn severity(&self) -> Option<Severity> {
+        match self {
+            Self::Config(error) => error.severity(),
+            Self::Discovery(error) => error.severity(),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn help(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.help(),
+            Self::Discovery(error) => error.help(),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.url(),
+            Self::Discovery(error) => error.url(),
+            Self::WorkerPool(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, IDiagnosis)]

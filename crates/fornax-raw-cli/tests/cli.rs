@@ -5,7 +5,7 @@ use clap::Parser;
 use fornax_raw::dng::metadata::{Directory, DngTag, Tag, TiffTag, Value};
 use fornax_raw::dng::writer::{DngWriter, DngWriterCompression};
 use fornax_raw::{MonoImage, RawMosaic};
-use fornax_raw_cli::{CliArgs, CliError, ConfigError, ConversionOutcome, run};
+use fornax_raw_cli::{CliArgs, CliError, ConfigError, ConversionOutcome, DiscoveryError, run};
 use image::GenericImageView;
 use mischief::IDiagnosis;
 use tempfile::tempdir;
@@ -196,4 +196,15 @@ fn cli_error_into_report_preserves_code_help_and_foreign_source() {
         Some("fornax::cli::config_unsupported")
     );
     assert!(unsupported.error().help().is_some());
+
+    let discovery = CliError::Discovery(DiscoveryError::ReadDirectory {
+        path: "missing_dir".into(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing directory"),
+    })
+    .into_report();
+    assert_eq!(
+        discovery.error().code(),
+        Some("fornax::cli::read_directory")
+    );
+    assert!(discovery.downcast_ref::<std::io::Error>().is_some());
 }
