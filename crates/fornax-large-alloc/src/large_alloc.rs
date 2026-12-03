@@ -36,26 +36,20 @@
 //! disabling first-touch huge pages; that ordering was the bug in the first
 //! probe.
 
-use std::fmt;
-
 use bytemuck::Zeroable;
+use mischief_api::IDiagnosis;
 
 /// Failure to describe or allocate the requested sample buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IDiagnosis)]
+#[diagnosis(display, error)]
 pub enum AllocError {
     /// The element count and type do not fit in an allocator layout.
+    #[diagnosis(
+        description = "sample allocation layout overflow",
+        code = "fornax::alloc::layout_overflow"
+    )]
     LayoutOverflow,
 }
-
-impl fmt::Display for AllocError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LayoutOverflow => formatter.write_str("sample allocation layout overflow"),
-        }
-    }
-}
-
-impl std::error::Error for AllocError {}
 
 #[cfg(any(test, all(target_os = "linux", not(miri), feature = "large-page-hint")))]
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;

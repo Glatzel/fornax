@@ -19,6 +19,7 @@ fornax-codec = { workspace = true, default-features = false, features = ["deflat
 fornax-core = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 memmap2.workspace = true
+mischief-api.workspace = true
 num_enum.workspace = true
 strum.workspace = true
 

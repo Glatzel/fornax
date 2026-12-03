@@ -3,6 +3,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use sha2::{Digest, Sha256};
+
 use crate::manifest::corpus_path;
 use crate::model::{ManifestRow, Result, TrackerError};
 use crate::stages::{StageRow, runner_row};
@@ -77,10 +79,36 @@ pub fn run_isolation(
     }
 }
 
+pub(crate) fn acquire_materialize_lock(corpus: &std::path::Path) -> Result<fs::File> {
+    let canonical = fs::canonicalize(corpus).unwrap_or_else(|_| corpus.to_path_buf());
+    let key = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+    let lock_path = std::env::temp_dir().join(format!("fornax-lfs-materialize-{key}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            TrackerError::new(format!(
+                "opening materialize lock {} failed: {error}",
+                lock_path.display()
+            ))
+        })?;
+    file.lock().map_err(|error| {
+        TrackerError::new(format!(
+            "acquiring materialize lock {} failed: {error}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(file)
+}
+
 pub fn materialize(corpus: &std::path::Path, rows: &[ManifestRow]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let _lock = acquire_materialize_lock(corpus)?;
     let pending = rows
         .iter()
         .filter_map(|row| {

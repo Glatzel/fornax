@@ -652,3 +652,26 @@ fn baseline_roundtrip_keeps_models_and_rows_stable() {
     let parsed = read_baseline_csv(bytes.as_slice()).unwrap();
     assert_eq!(parsed, BaselineCsv { rows });
 }
+
+#[test]
+fn materialize_lock_serializes_concurrent_callers_without_touching_corpus() {
+    let temp = tempdir().unwrap();
+    let corpus = temp.path().to_path_buf();
+    let lock = crate::runner::acquire_materialize_lock(&corpus).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let corpus_thread = corpus.clone();
+    let handle = std::thread::spawn(move || {
+        let _second = crate::runner::acquire_materialize_lock(&corpus_thread).unwrap();
+        tx.send(()).unwrap();
+    });
+
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(lock);
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    handle.join().unwrap();
+    assert_eq!(fs::read_dir(&corpus).unwrap().count(), 0);
+}

@@ -29,8 +29,9 @@ pub const BASELINE_HEADER: [&str; 23] = [
     "tile_height",
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrackerError(pub String);
+#[derive(Clone, Debug, Eq, mischief::IDiagnosis, PartialEq)]
+#[diagnosis(display, error, code = "fornax::tracker::error")]
+pub struct TrackerError(#[diagnosis(description)] pub String);
 
 impl TrackerError {
     pub fn new<S>(message: S) -> Self
@@ -40,14 +41,6 @@ impl TrackerError {
         Self(message.into())
     }
 }
-
-impl fmt::Display for TrackerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TrackerError {}
 
 impl From<std::io::Error> for TrackerError {
     fn from(error: std::io::Error) -> Self { Self(error.to_string()) }

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
+use mischief_api::IDiagnosis;
 
 pub mod constants;
 #[cfg(feature = "raster")]
@@ -132,20 +133,13 @@ pub enum ByteOrder {
 }
 
 /// TIFF parsing or writing failure.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TiffError(Box<str>);
+#[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error, code = "fornax::tiff::error")]
+pub struct TiffError(#[diagnosis(description)] Box<str>);
 
 impl TiffError {
     pub(crate) fn new(detail: impl Into<Box<str>>) -> Self { Self(detail.into()) }
 }
-
-impl fmt::Display for TiffError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TiffError {}
 
 #[cfg(all(test, unix))]
 mod source_tests {

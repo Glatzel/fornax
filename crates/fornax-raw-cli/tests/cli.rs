@@ -5,8 +5,9 @@ use clap::Parser;
 use fornax_raw::dng::metadata::{Directory, DngTag, Tag, TiffTag, Value};
 use fornax_raw::dng::writer::{DngWriter, DngWriterCompression};
 use fornax_raw::{MonoImage, RawMosaic};
-use fornax_raw_cli::{CliArgs, ConversionOutcome, run};
+use fornax_raw_cli::{CliArgs, CliError, ConfigError, ConversionOutcome, DiscoveryError, run};
 use image::GenericImageView;
+use mischief::IDiagnosis;
 use tempfile::tempdir;
 
 fn metadata(width: u32, height: u32) -> Directory {
@@ -173,4 +174,37 @@ fn renders_16bit_tiff_and_preview_jpeg() {
     assert_eq!(tiff.dimensions(), (8, 8));
     let jpeg_bytes = fs::read(output.join("image.jpg")).unwrap();
     assert!(jpeg_bytes.starts_with(&[0xff, 0xd8]));
+}
+
+#[test]
+fn cli_error_into_report_preserves_code_help_and_foreign_source() {
+    let missing = tempdir().unwrap().path().join("missing.toml");
+    let error = CliError::Config(ConfigError::Read {
+        path: missing,
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+    });
+    let report = error.into_report();
+    assert_eq!(report.error().code(), Some("fornax::cli::config_read"));
+    assert!(report.downcast_ref::<std::io::Error>().is_some());
+
+    let unsupported = CliError::Config(ConfigError::Unsupported {
+        path: "config.yaml".into(),
+    })
+    .into_report();
+    assert_eq!(
+        unsupported.error().code(),
+        Some("fornax::cli::config_unsupported")
+    );
+    assert!(unsupported.error().help().is_some());
+
+    let discovery = CliError::Discovery(DiscoveryError::ReadDirectory {
+        path: "missing_dir".into(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing directory"),
+    })
+    .into_report();
+    assert_eq!(
+        discovery.error().code(),
+        Some("fornax::cli::read_directory")
+    );
+    assert!(discovery.downcast_ref::<std::io::Error>().is_some());
 }

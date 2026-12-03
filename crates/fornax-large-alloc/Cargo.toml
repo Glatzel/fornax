@@ -11,6 +11,7 @@ large-page-hint = ["dep:libc"]
 
 [dependencies]
 bytemuck.workspace = true
+mischief-api.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }

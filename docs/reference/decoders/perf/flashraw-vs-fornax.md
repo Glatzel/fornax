@@ -57,9 +57,6 @@ opcodes; those rows remain Fornax regression hashes rather than cross-reference
 equality claims. Truncated or invalid streams return errors rather than being
 padded and decoded.
 
-Historical mismatch investigation and pre-fix hashes are retained in the
-[decoder performance archive](../../../archive/reference/decoders/perf/).
-
 ## Results
 
 Values are milliseconds as `F / FR (F divided by FR)` with FlashRaw crop and
@@ -163,7 +160,7 @@ evidence required before work starts.
    at 16T) after parallel 4-plane interleaving and `decode_nontop_line` cleanup.
    Further 16T scaling requires a verifiable intra-plane checkpoint (bit
    position, Rice state, predictor rows, and global ordinal). The prototype and
-   failed checkpoint gate are in `docs/plans/chore-crx-intra-plane-start.md`.
+   failed checkpoint gate are in [CRX intra-plane parallelism](../design/crx-intra-plane-parallelism.md).
 2. **DNG lossless-JPEG single scan.** Pentax 645Z is down to `1.87x` at 16T
    (`0.98x` at 1T) via exact SWAR unstuffing and 2-component predictor-1
    decoding. Closing the remaining 16T gap requires reopening the
@@ -247,7 +244,7 @@ evidence required before work starts.
   identity-curve fast path. Fornax keeps checked reads and must verify curve
   identity by value once per decode before skipping lookup.
 
-## Retained decisions and archive
+## Retained decisions
 
 - Linux final-output allocation deliberately retains natural alignment and
   `MADV_HUGEPAGE` behind the owned `Vec` API. Invariants and rejected
@@ -260,9 +257,6 @@ evidence required before work starts.
   `lto=thin`, `codegen-units=1` release profile.
 - FlashRaw's 16T Huffman path uses about 235 MiB. Current Fornax Huffman peak
   RSS is about 181-190 MiB, within the 1.5x growth gate.
-- Historical ARW inventories, DNG evidence, FlashRaw 0.2.0 source comparison,
-  crop/cast-era reports, and rejected experiment tables are under the
-  [decoder performance archive](../../../archive/reference/decoders/perf/).
 
 ## Rejected experiments
 
@@ -306,7 +300,5 @@ evidence required before work starts.
 - `crates/fornax-codec/src/deflate.rs` reusable `Decompress` inside `par_chunks_mut(band_stride)`: 10-alt A/B neutral within control drift (`-1.16%` FP24, `-1.32%` FP32, `-0.57%` FP16); dropped.
 - `crates/fornax-raw/src/decoder/nikon/codec.rs` `zeroed_samples` in `decode_packed`: 1T improved `-56.69%`/`-60.75%` on D6/Z7 but 8T/16T regressed `+27.18%/+99.62%` (D6) and `+25.46%/+93.10%` (Z7) from THP folio contention; dropped.
 - `crates/fornax-raw/src/decoder/nikon/codec.rs` zipped chunk iterator cleanup in `unpack_row_chunked_14_le`: 10-alt A/B neutral within noise (`D6 +0.01%/-0.21%`, `Z7 -0.28%/+0.80%` at 1T/16T); dropped.
-- Historical neutral and regressed decoder experiments are indexed in the
-  [decoder performance archive](../../../archive/reference/decoders/perf/);
-  do not repeat one without new profile evidence. New candidates are recorded
-  here only after measurement.
+- Do not repeat a rejected experiment without new profile evidence; record new
+  candidates only after measurement.

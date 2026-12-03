@@ -9,6 +9,7 @@ pub use bench::*;
 pub use dirs::*;
 use generic_num::num;
 use image::{ImageBuffer, Pixel, PixelWithColorType, Primitive as ImagePrimitive};
+use mischief::{IntoMischief, WrapErr};
 use num_traits::Float;
 
 pub fn setup() { clerk::init_log_with_level(clerk::LevelFilter::TRACE); }
@@ -25,7 +26,13 @@ where
     C: Deref<Target = [P::Subpixel]>,
     ImageBuffer<Q, Vec<u16>>: image::GenericImageView,
 {
-    std::fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .into_mischief()
+            .wrap_err_with(|| format!("failed to create directory {}", parent.display()))?;
+    }
     let (width, height) = image.dimensions();
     ImageBuffer::<Q, Vec<u16>>::from_raw(
         width,
@@ -43,7 +50,16 @@ where
             })
             .collect(),
     )
-    .ok_or_else(|| std::io::Error::other("f32 plane dimensions are inconsistent"))?
-    .save(path)?;
+    .ok_or_else(|| {
+        mischief::mischief!(
+            "f32 plane dimensions {}x{} are inconsistent",
+            width,
+            height,
+            code = "fornax::devtool::invalid_dimensions"
+        )
+    })?
+    .save(path)
+    .into_mischief()
+    .wrap_err_with(|| format!("failed to save image {}", path.display()))?;
     Ok(())
 }

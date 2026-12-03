@@ -9,6 +9,7 @@ use fornax_raw::demosaic::{Demosaic, IDemosaic, LazyDemosaic};
 use fornax_raw::{BayerPattern, MonoImage, RgbImage};
 use fornax_tiff::image::{TiffImage, TypedTiffImage};
 use fornax_tiff::writer::TiffWriteOptions;
+use mischief::{IntoMischief, WrapErr};
 
 /// Production-ready demosaicing methods supported by this comparison harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,14 +189,17 @@ pub fn demosaic_tiff(
     pattern: BayerPattern,
     method: ProductionMethod,
 ) -> mischief::Result<(u32, u32)> {
-    let image = TiffImage::open(input_path)?;
+    let image = TiffImage::open(input_path)
+        .into_mischief()
+        .wrap_err_with(|| format!("failed to open input TIFF {}", input_path.display()))?;
     let mono: MonoImage<f32> = match image {
         TiffImage::F32(TypedTiffImage::Mono(mono)) => mono,
         other => {
             mischief::bail!(
                 "expected 1-channel f32 mono TIFF at {}, found {}ch",
                 input_path.display(),
-                other.samples_per_pixel()
+                other.samples_per_pixel(),
+                code = "fornax::compare_demosaic::invalid_input"
             );
         }
     };
@@ -204,9 +208,14 @@ pub fn demosaic_tiff(
     let rgb: RgbImage<f32> = method.to_demosaic().demosaic(&mono, pattern)?.collect();
 
     if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)
+            .into_mischief()
+            .wrap_err_with(|| format!("failed to create output directory {}", parent.display()))?;
     }
-    TiffImage::from(rgb).save(output_path, &TiffWriteOptions::default())?;
+    TiffImage::from(rgb)
+        .save(output_path, &TiffWriteOptions::default())
+        .into_mischief()
+        .wrap_err_with(|| format!("failed to write output TIFF {}", output_path.display()))?;
 
     Ok((width, height))
 }

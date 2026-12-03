@@ -1,4 +1,4 @@
-use thiserror::Error;
+use mischief_api::IDiagnosis;
 
 use crate::SampleBufferError;
 
@@ -10,14 +10,15 @@ use crate::SampleBufferError;
 /// let error = fornax_codec::CodecError::InvalidInput("bad payload".into());
 /// assert!(matches!(error, fornax_codec::CodecError::InvalidInput(_)));
 /// ```
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
 pub enum CodecError {
     /// The encoded payload or requested sample layout is malformed.
-    #[error("{0}")]
-    InvalidInput(Box<str>),
+    #[diagnosis(code = "fornax::codec::invalid_input")]
+    InvalidInput(#[diagnosis(description)] Box<str>),
     /// The codec does not support the requested operation or layout.
-    #[error("{0}")]
-    Unsupported(Box<str>),
+    #[diagnosis(code = "fornax::codec::unsupported")]
+    Unsupported(#[diagnosis(description)] Box<str>),
 }
 
 impl From<SampleBufferError> for CodecError {

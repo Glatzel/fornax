@@ -29,8 +29,8 @@ fornax-core.workspace = true
 fornax-large-alloc.workspace = true
 image.workspace = true
 jxl-oxide = { workspace = true, optional = true }
+mischief-api.workspace = true
 rayon.workspace = true
-thiserror.workspace = true
 weezl = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }

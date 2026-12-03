@@ -52,12 +52,10 @@ an excuse to add a `decode_into` contract without a separate API decision.
   and 1.6% on a full 5D3 output, so it did not justify a new public API and
   partial-write semantics.
 - Feature-off, native-CPU, LTO, reusable-unstuffing, and alternative Huffman
-  table experiments were neutral, mixed, or regressions. Their detailed
-  evidence remains in the archived DNG performance pack.
+  table experiments were neutral, mixed, or regressions.
 
 ## Evidence
 
 The reproducible probe is
 `crates/fornax-raw/benches/dng_gap_probe`; the implementation is
-`crates/fornax-large-alloc`. Detailed historical measurements are under
-[the archived decoder performance evidence](../../../archive/reference/decoders/perf/).
+`crates/fornax-large-alloc`.

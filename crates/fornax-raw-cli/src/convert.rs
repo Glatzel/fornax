@@ -12,9 +12,9 @@ use fornax_raw::protocol::{IDecoder, IPostProcessor, IPreprocessor};
 use fornax_raw::{RawError, RawFormat, RgbImage};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+use mischief::{IDiagnosis, Severity};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
-use thiserror::Error;
 
 use crate::config::{CliArgs, OutputFormat, ResolvedConfig, resolve_config};
 use crate::discover::{DiscoveryError, InputJob, plan_inputs};
@@ -68,31 +68,154 @@ impl fmt::Display for ConversionOutcome {
 }
 
 /// Top-level CLI failure before per-file outcomes are available.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum CliError {
-    #[error(transparent)]
-    Config(#[from] crate::ConfigError),
-    #[error(transparent)]
-    Discovery(#[from] DiscoveryError),
-    #[error("creating worker pool failed: {0}")]
+    Config(crate::ConfigError),
+    Discovery(DiscoveryError),
     WorkerPool(String),
 }
 
-#[derive(Debug, Error)]
+impl CliError {
+    /// Converts this error into a mischief report, preserving nested foreign
+    /// sources.
+    pub fn into_report(self) -> mischief::Report {
+        match self {
+            Self::Config(error) => error.into_report(),
+            Self::Discovery(error) => error.into_report(),
+            Self::WorkerPool(message) => mischief::Report::new(
+                mischief::MischiefError::builder(format!("creating worker pool failed: {message}"))
+                    .code("fornax::cli::worker_pool")
+                    .build(),
+            ),
+        }
+    }
+}
+
+impl From<crate::ConfigError> for CliError {
+    fn from(value: crate::ConfigError) -> Self { Self::Config(value) }
+}
+
+impl From<DiscoveryError> for CliError {
+    fn from(value: DiscoveryError) -> Self { Self::Discovery(value) }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => fmt::Display::fmt(error, formatter),
+            Self::Discovery(error) => fmt::Display::fmt(error, formatter),
+            Self::WorkerPool(message) => {
+                write!(formatter, "creating worker pool failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => std::error::Error::source(error),
+            Self::Discovery(error) => std::error::Error::source(error),
+            Self::WorkerPool(_) => None,
+        }
+    }
+}
+
+impl IDiagnosis for CliError {
+    fn description(&self) -> &str {
+        match self {
+            Self::Config(error) => error.description(),
+            Self::Discovery(error) => error.description(),
+            Self::WorkerPool(_) => "creating worker pool failed: {0}",
+        }
+    }
+
+    fn fmt_description(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => error.fmt_description(formatter),
+            Self::Discovery(error) => error.fmt_description(formatter),
+            Self::WorkerPool(message) => {
+                write!(formatter, "creating worker pool failed: {message}")
+            }
+        }
+    }
+
+    fn source(&self) -> Option<&dyn IDiagnosis> {
+        match self {
+            Self::Config(error) => IDiagnosis::source(error),
+            Self::Discovery(error) => IDiagnosis::source(error),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.code(),
+            Self::Discovery(error) => error.code(),
+            Self::WorkerPool(_) => Some("fornax::cli::worker_pool"),
+        }
+    }
+
+    fn severity(&self) -> Option<Severity> {
+        match self {
+            Self::Config(error) => error.severity(),
+            Self::Discovery(error) => error.severity(),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn help(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.help(),
+            Self::Discovery(error) => error.help(),
+            Self::WorkerPool(_) => None,
+        }
+    }
+
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Config(error) => error.url(),
+            Self::Discovery(error) => error.url(),
+            Self::WorkerPool(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
+enum OutputError {
+    #[diagnosis(transparent(foreign))]
+    Io(#[diagnosis(from)] std::io::Error),
+    #[diagnosis(transparent(foreign))]
+    Image(#[diagnosis(from)] image::ImageError),
+    #[diagnosis(transparent(foreign))]
+    Json(#[diagnosis(from)] serde_json::Error),
+    #[diagnosis(code = "fornax::cli::output_message")]
+    Message(#[diagnosis(description)] Box<str>),
+}
+
+#[derive(Debug, IDiagnosis)]
+#[diagnosis(display, error)]
 enum ConvertError {
-    #[error(transparent)]
-    Raw(#[from] RawError),
-    #[error("creating output directory {path} failed: {source}")]
+    #[diagnosis(transparent)]
+    Raw(#[diagnosis(from)] RawError),
+    #[diagnosis(
+        description = "creating output directory {path:?} failed",
+        code = "fornax::cli::output_directory"
+    )]
     OutputDirectory {
         path: PathBuf,
-        #[source]
+        #[diagnosis(source(foreign))]
         source: std::io::Error,
     },
-    #[error("writing output {path} failed: {source}")]
+    #[diagnosis(
+        description = "writing output {path:?} failed",
+        code = "fornax::cli::write_output"
+    )]
     Output {
         path: PathBuf,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        #[diagnosis(source)]
+        source: OutputError,
     },
 }
 
@@ -116,9 +239,20 @@ fn convert_job(job: &InputJob, config: &ResolvedConfig) -> ConversionOutcome {
         Ok(outcome) => outcome,
         Err(error) => ConversionOutcome::Failed {
             input: job.input.clone(),
-            error: error.to_string(),
+            error: format_error_chain(&error),
         },
     }
+}
+
+fn format_error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        current = source.source();
+    }
+    message
 }
 
 fn convert_job_inner(
@@ -227,11 +361,11 @@ fn write_tiff(image: &RgbImage<f32>, path: &Path) -> Result<(), ConvertError> {
     let tiff = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(width, height, samples)
         .ok_or_else(|| ConvertError::Output {
             path: path.to_owned(),
-            source: "RGB dimensions are inconsistent".into(),
+            source: OutputError::Message("RGB dimensions are inconsistent".into()),
         })?;
     tiff.save(path).map_err(|source| ConvertError::Output {
         path: path.to_owned(),
-        source: Box::new(source),
+        source: source.into(),
     })
 }
 
@@ -247,13 +381,13 @@ fn write_jpeg(image: &RgbImage<f32>, path: &Path, quality: u8) -> Result<(), Con
         .collect();
     let file = fs::File::create(path).map_err(|source| ConvertError::Output {
         path: path.to_owned(),
-        source: Box::new(source),
+        source: source.into(),
     })?;
     JpegEncoder::new_with_quality(file, quality)
         .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
         .map_err(|source| ConvertError::Output {
             path: path.to_owned(),
-            source: Box::new(source),
+            source: source.into(),
         })
 }
 
@@ -281,11 +415,11 @@ fn write_metadata_json(output: &Path, metadata: &Directory) -> Result<(), Conver
         serde_json::to_vec_pretty(&directory_to_json_value(metadata)).map_err(|source| {
             ConvertError::Output {
                 path: path.clone(),
-                source: Box::new(source),
+                source: source.into(),
             }
         })?;
     fs::write(&path, bytes).map_err(|source| ConvertError::Output {
         path: path.clone(),
-        source: Box::new(source),
+        source: source.into(),
     })
 }
