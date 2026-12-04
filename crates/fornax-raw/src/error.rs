@@ -3,40 +3,22 @@ use mischief_api::IDiagnosis;
 #[derive(Clone, Debug, IDiagnosis, PartialEq, Eq)]
 #[diagnosis(display, error)]
 pub enum RawValidationError {
-    #[diagnosis(
-        description = "invalid decoded RAW image",
-        code = "fornax::raw::invalid_image"
-    )]
+    #[diagnosis(description = "invalid decoded RAW image")]
     InvalidImage,
-    #[diagnosis(
-        description = "decoded RAW contains a non-finite sample",
-        code = "fornax::raw::non_finite_sample"
-    )]
+    #[diagnosis(description = "decoded RAW contains a non-finite sample")]
     NonFiniteSample,
 }
 
 #[derive(Clone, Debug, IDiagnosis, PartialEq, Eq)]
 #[diagnosis(display, error)]
 pub enum MetadataValidationError {
-    #[diagnosis(
-        description = "invalid RAW image geometry: {0}",
-        code = "fornax::raw::invalid_geometry"
-    )]
+    #[diagnosis(description = "invalid RAW image geometry: {0}")]
     InvalidGeometry(Box<str>),
-    #[diagnosis(
-        description = "invalid active area: {0}",
-        code = "fornax::raw::invalid_active_area"
-    )]
+    #[diagnosis(description = "invalid active area: {0}")]
     InvalidActiveArea(Box<str>),
-    #[diagnosis(
-        description = "invalid default crop: {0}",
-        code = "fornax::raw::invalid_default_crop"
-    )]
+    #[diagnosis(description = "invalid default crop: {0}")]
     InvalidDefaultCrop(Box<str>),
-    #[diagnosis(
-        description = "invalid RAW levels: {0}",
-        code = "fornax::raw::invalid_levels"
-    )]
+    #[diagnosis(description = "invalid RAW levels: {0}")]
     InvalidLevels(Box<str>),
 }
 
@@ -53,85 +35,66 @@ pub enum MetadataValidationError {
 #[derive(Clone, Debug, IDiagnosis, PartialEq, Eq)]
 #[diagnosis(display, error)]
 pub enum RawError {
-    #[diagnosis(
-        description = "invalid RAW input: {0}",
-        code = "fornax::raw::invalid_input"
-    )]
+    #[diagnosis(description = "invalid RAW input: {0}")]
     InvalidInput(Box<str>),
-    #[diagnosis(
-        description = "unsupported Bayer pattern: {0}",
-        code = "fornax::raw::unsupported_pattern"
-    )]
+    #[diagnosis(description = "unsupported Bayer pattern: {0}")]
     UnsupportedPattern(Box<str>),
-    #[diagnosis(
-        description = "unsupported RAW format or layout: {0}",
-        code = "fornax::raw::unsupported"
-    )]
+    #[diagnosis(description = "unsupported RAW format or layout: {0}")]
     Unsupported(Box<str>),
-    #[diagnosis(
-        description = "decoder backend failure: {0}",
-        code = "fornax::raw::backend"
-    )]
+    #[diagnosis(description = "decoder backend failure: {0}")]
     Backend(Box<str>),
     #[diagnosis(transparent)]
     InvalidMetadata(#[diagnosis(from)] MetadataValidationError),
     #[diagnosis(transparent)]
     InvalidOutput(#[diagnosis(from)] RawValidationError),
-    #[diagnosis(code = "fornax::raw::other")]
     Other(#[diagnosis(description)] Box<str>),
-    #[diagnosis(
-        description = "image dimensions must not be zero",
-        code = "fornax::raw::empty_image"
-    )]
+    #[diagnosis(description = "image dimensions must not be zero")]
     EmptyImage,
     #[diagnosis(
-        description = "image dimensions {width}x{height} exceed the platform address space",
-        code = "fornax::raw::image_too_large"
+        description = "image dimensions {width}x{height} exceed the platform address space"
     )]
-    ImageTooLarge { width: usize, height: usize },
+    ImageTooLarge {
+        width: usize,
+        height: usize,
+    },
     #[diagnosis(
-        description = "image has {actual} samples but dimensions require at least {expected}",
-        code = "fornax::raw::invalid_sample_count"
+        description = "image has {actual} samples but dimensions require at least {expected}"
     )]
-    InvalidSampleCount { expected: usize, actual: usize },
-    #[diagnosis(
-        description = "black-level pattern must not be empty",
-        code = "fornax::raw::invalid_black_pattern"
-    )]
+    InvalidSampleCount {
+        expected: usize,
+        actual: usize,
+    },
+    #[diagnosis(description = "black-level pattern must not be empty")]
     InvalidBlackPattern,
     #[diagnosis(
-        description = "black_delta_h length {actual} does not match image width {expected}",
-        code = "fornax::raw::black_delta_width_mismatch"
+        description = "black_delta_h length {actual} does not match image width {expected}"
     )]
-    BlackDeltaWidthMismatch { expected: usize, actual: usize },
+    BlackDeltaWidthMismatch {
+        expected: usize,
+        actual: usize,
+    },
     #[diagnosis(
-        description = "black_delta_v length {actual} does not match image height {expected}",
-        code = "fornax::raw::black_delta_height_mismatch"
+        description = "black_delta_v length {actual} does not match image height {expected}"
     )]
-    BlackDeltaHeightMismatch { expected: usize, actual: usize },
-    #[diagnosis(
-        description = "invalid color transform: {0}",
-        code = "fornax::raw::invalid_color_transform"
-    )]
+    BlackDeltaHeightMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    #[diagnosis(description = "invalid color transform: {0}")]
     InvalidColorTransform(Box<str>),
-    #[diagnosis(
-        description = "unsupported decoder operation: {operation}",
-        code = "fornax::raw::write_unsupported"
-    )]
-    WriteUnsupported { operation: Box<str> },
-    #[diagnosis(
-        description = "{operation} failed: {detail}",
-        code = "fornax::raw::write_io"
-    )]
+    #[diagnosis(description = "unsupported decoder operation: {operation}")]
+    WriteUnsupported {
+        operation: Box<str>,
+    },
+    #[diagnosis(description = "{operation} failed: {detail}")]
     WriteIo {
         operation: Box<str>,
         detail: Box<str>,
     },
-    #[diagnosis(
-        description = "invalid DNG metadata: {detail}",
-        code = "fornax::raw::write_invalid_metadata"
-    )]
-    WriteInvalidMetadata { detail: Box<str> },
+    #[diagnosis(description = "invalid DNG metadata: {detail}")]
+    WriteInvalidMetadata {
+        detail: Box<str>,
+    },
 }
 
 /// Decode-stage failure.
@@ -150,10 +113,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_error_exposes_code_and_transparent_metadata() {
+    fn raw_error_exposes_transparent_metadata() {
         let metadata = MetadataValidationError::InvalidGeometry("zero width".into());
         let error = RawError::from(metadata);
-        assert_eq!(error.code(), Some("fornax::raw::invalid_geometry"));
+        assert_eq!(error.code(), None);
         assert_eq!(error.to_string(), "invalid RAW image geometry: zero width");
 
         let report = mischief::Report::new(error.into_diagnosis());
@@ -166,7 +129,7 @@ mod tests {
     #[test]
     fn raw_error_other_uses_field_description() {
         let error = RawError::Other("custom failure".into());
-        assert_eq!(error.code(), Some("fornax::raw::other"));
+        assert_eq!(error.code(), None);
         assert_eq!(error.to_string(), "custom failure");
     }
 }

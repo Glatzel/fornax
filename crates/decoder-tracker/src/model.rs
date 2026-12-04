@@ -30,7 +30,7 @@ pub const BASELINE_HEADER: [&str; 23] = [
 ];
 
 #[derive(Clone, Debug, Eq, mischief::IDiagnosis, PartialEq)]
-#[diagnosis(display, error, code = "fornax::tracker::error")]
+#[diagnosis(display, error)]
 pub struct TrackerError(#[diagnosis(description)] pub String);
 
 impl TrackerError {

@@ -198,8 +198,7 @@ pub fn demosaic_tiff(
             mischief::bail!(
                 "expected 1-channel f32 mono TIFF at {}, found {}ch",
                 input_path.display(),
-                other.samples_per_pixel(),
-                code = "fornax::compare_demosaic::invalid_input"
+                other.samples_per_pixel()
             );
         }
     };

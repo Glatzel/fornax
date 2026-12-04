@@ -44,10 +44,7 @@ use mischief_api::IDiagnosis;
 #[diagnosis(display, error)]
 pub enum AllocError {
     /// The element count and type do not fit in an allocator layout.
-    #[diagnosis(
-        description = "sample allocation layout overflow",
-        code = "fornax::alloc::layout_overflow"
-    )]
+    #[diagnosis(description = "sample allocation layout overflow")]
     LayoutOverflow,
 }
 

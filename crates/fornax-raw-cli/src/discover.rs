@@ -19,28 +19,18 @@ pub struct InputJob {
 #[derive(Debug, IDiagnosis)]
 #[diagnosis(display, error)]
 pub enum DiscoveryError {
-    #[diagnosis(
-        description = "input does not exist: {0:?}",
-        code = "fornax::cli::missing_input_path"
-    )]
+    #[diagnosis(description = "input does not exist: {0:?}")]
     MissingInput(PathBuf),
-    #[diagnosis(
-        description = "reading directory {path:?} failed",
-        code = "fornax::cli::read_directory"
-    )]
+    #[diagnosis(description = "reading directory {path:?} failed")]
     ReadDirectory {
         path: PathBuf,
         #[diagnosis(source(foreign))]
         source: std::io::Error,
     },
-    #[diagnosis(
-        description = "input has no supported RAW extension: {0:?}",
-        code = "fornax::cli::unsupported_input"
-    )]
+    #[diagnosis(description = "input has no supported RAW extension: {0:?}")]
     UnsupportedInput(PathBuf),
     #[diagnosis(
         description = "multiple inputs map to the same output: {0:?}",
-        code = "fornax::cli::duplicate_output",
         help = "use a distinct output directory or avoid colliding input filenames"
     )]
     DuplicateOutput(PathBuf),

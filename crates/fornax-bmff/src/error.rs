@@ -5,15 +5,9 @@ use mischief_api::IDiagnosis;
 #[diagnosis(display, error)]
 pub enum BmffError {
     /// The byte stream or box layout is malformed.
-    #[diagnosis(
-        description = "invalid BMFF input: {0}",
-        code = "fornax::bmff::invalid_input"
-    )]
+    #[diagnosis(description = "invalid BMFF input: {0}")]
     InvalidInput(Box<str>),
     /// A configured parser limit was exceeded.
-    #[diagnosis(
-        description = "BMFF limit exceeded: {0}",
-        code = "fornax::bmff::limit_exceeded"
-    )]
+    #[diagnosis(description = "BMFF limit exceeded: {0}")]
     LimitExceeded(Box<str>),
 }

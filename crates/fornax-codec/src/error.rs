@@ -14,10 +14,8 @@ use crate::SampleBufferError;
 #[diagnosis(display, error)]
 pub enum CodecError {
     /// The encoded payload or requested sample layout is malformed.
-    #[diagnosis(code = "fornax::codec::invalid_input")]
     InvalidInput(#[diagnosis(description)] Box<str>),
     /// The codec does not support the requested operation or layout.
-    #[diagnosis(code = "fornax::codec::unsupported")]
     Unsupported(#[diagnosis(description)] Box<str>),
 }
 
