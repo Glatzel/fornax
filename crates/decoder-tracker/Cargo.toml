@@ -9,6 +9,7 @@ name = "decoder-tracker"
 path = "src/main.rs"
 
 [dependencies]
+bytemuck.workspace = true
 clap.workspace = true
 clap-verbosity-flag.workspace = true
 clerk = { workspace = true, features = ["tracing"] }

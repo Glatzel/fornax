@@ -610,6 +610,7 @@ name = "decoder-tracker"
 version = "0.0.17"
 dependencies = [
  "assert_cmd",
+ "bytemuck",
  "clap",
  "clap-verbosity-flag",
  "clerk",
@@ -818,6 +819,7 @@ dependencies = [
  "jxl-oxide",
  "mischief-api",
  "rayon",
+ "rstest",
  "weezl 0.2.1",
  "zstd",
  "zune-jpeg 0.5.15",
@@ -921,6 +923,7 @@ dependencies = [
  "memmap2",
  "mischief-api",
  "num_enum",
+ "rstest",
  "strum",
 ]
 

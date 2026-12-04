@@ -1395,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_fp16_and_fp24_widening_are_bit_identical_to_extend_float_for_every_pattern() {
+    fn fast_fp16_widening_is_bit_identical_to_extend_float_for_every_pattern() {
         for raw in 0..=0xffff_u32 {
             assert_eq!(
                 super::extend_fp16(raw).to_bits(),
@@ -1403,7 +1403,31 @@ mod tests {
                 "fp16 raw=0x{raw:04x}"
             );
         }
-        for raw in 0..=0x00ff_ffff_u32 {
+    }
+
+    #[rstest::rstest]
+    #[case(0)]
+    #[case(1)]
+    #[case(2)]
+    #[case(3)]
+    #[case(4)]
+    #[case(5)]
+    #[case(6)]
+    #[case(7)]
+    #[case(8)]
+    #[case(9)]
+    #[case(10)]
+    #[case(11)]
+    #[case(12)]
+    #[case(13)]
+    #[case(14)]
+    #[case(15)]
+    fn fast_fp24_widening_is_bit_identical_to_extend_float_for_every_pattern(
+        #[case] partition: u32,
+    ) {
+        const CHUNK: u32 = 1 << 20;
+        let start = partition * CHUNK;
+        for raw in start..(start + CHUNK) {
             assert_eq!(
                 super::extend_fp24(raw).to_bits(),
                 super::extend_float(raw, 16, 7).to_bits(),

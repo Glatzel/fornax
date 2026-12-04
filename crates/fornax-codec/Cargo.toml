@@ -37,3 +37,4 @@ zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 image = { workspace = true, features = ["jpeg"] }
+rstest.workspace = true

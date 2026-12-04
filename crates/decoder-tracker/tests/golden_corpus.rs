@@ -9,7 +9,7 @@ use decoder_tracker::runner::materialize;
 use rstest::rstest;
 use sha2::{Digest, Sha256};
 
-const CORPUS_PARTITIONS: usize = 4;
+const CORPUS_PARTITIONS: usize = 16;
 
 fn repository_root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../..") }
 
@@ -26,9 +26,10 @@ fn corpus_fixture() -> &'static CorpusFixture {
         let corpus = root.join("external/raw.pixls.us");
         let manifest_path = root.join("crates/decoder-tracker/golden/test-manifest.csv");
         let hashes_path = root.join("crates/decoder-tracker/golden/decode-hashes.csv");
-        let rows = read_manifest_csv(fs::read(manifest_path).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        materialize(&corpus, &rows).map_err(|error| error.to_string())?;
+        let mut rows =
+            read_manifest_csv(fs::read(manifest_path).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
         let expected = read_golden_csv(fs::read(hashes_path).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
         Ok(CorpusFixture {
@@ -48,18 +49,38 @@ fn corpus_fixture() -> &'static CorpusFixture {
 #[case(1)]
 #[case(2)]
 #[case(3)]
+#[case(4)]
+#[case(5)]
+#[case(6)]
+#[case(7)]
+#[case(8)]
+#[case(9)]
+#[case(10)]
+#[case(11)]
+#[case(12)]
+#[case(13)]
+#[case(14)]
+#[case(15)]
 fn committed_golden_hashes_match_materialized_corpus(#[case] partition: usize) {
     if env::var_os("FORNAX_GOLDEN_CORPUS_REQUIRED").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
     }
 
     let fixture = corpus_fixture();
-    let actual = fixture
+    let partition_rows = fixture
         .rows
         .iter()
         .enumerate()
         .filter(|(index, _)| index % CORPUS_PARTITIONS == partition)
-        .map(|(_, row)| row)
+        .map(|(_, row)| row.clone())
+        .collect::<Vec<_>>();
+    if partition_rows.is_empty() {
+        return;
+    }
+
+    materialize(&fixture.corpus, &partition_rows).unwrap();
+    let actual = partition_rows
+        .iter()
         .map(|row| {
             let path = fixture.corpus.join(&row.path);
             let bytes = fs::read(&path)

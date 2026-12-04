@@ -8,6 +8,7 @@ use fornax_tiff::constants::PlanarConfiguration;
 use fornax_tiff::image::{TiffImage, TypedTiffImage};
 use fornax_tiff::parse;
 use fornax_tiff::writer::{TiffWriteOptions, TiffWriter, WriteStorage};
+use rstest::rstest;
 
 fn assert_tiff_image_bit_eq(actual: &TiffImage, expected: &TiffImage, context: &str) {
     match (actual, expected) {
@@ -116,38 +117,52 @@ fn all_test_images(w: u32, h: u32) -> Vec<(String, TiffImage, bool)> {
     out
 }
 
-#[test]
-fn full_matrix_round_trip_all_layouts_types_storages_and_codecs() {
+#[rstest]
+#[case(
+    "single_strip",
+    WriteStorage::Strips { rows_per_strip: None },
+    "chunky",
+    PlanarConfiguration::Chunky
+)]
+#[case(
+    "single_strip",
+    WriteStorage::Strips { rows_per_strip: None },
+    "planar",
+    PlanarConfiguration::Planar
+)]
+#[case(
+    "partial_strips",
+    WriteStorage::Strips { rows_per_strip: Some(3) },
+    "chunky",
+    PlanarConfiguration::Chunky
+)]
+#[case(
+    "partial_strips",
+    WriteStorage::Strips { rows_per_strip: Some(3) },
+    "planar",
+    PlanarConfiguration::Planar
+)]
+#[case(
+    "partial_tiles",
+    WriteStorage::Tiles { width: 4, height: 4 },
+    "chunky",
+    PlanarConfiguration::Chunky
+)]
+#[case(
+    "partial_tiles",
+    WriteStorage::Tiles { width: 4, height: 4 },
+    "planar",
+    PlanarConfiguration::Planar
+)]
+fn full_matrix_round_trip_all_layouts_types_storages_and_codecs(
+    #[case] storage_label: &str,
+    #[case] storage: WriteStorage,
+    #[case] planar_label: &str,
+    #[case] planar: PlanarConfiguration,
+) {
     let width = 11_u32;
     let height = 7_u32;
     let images = all_test_images(width, height);
-
-    let storages = [
-        (
-            "single_strip",
-            WriteStorage::Strips {
-                rows_per_strip: None,
-            },
-        ),
-        (
-            "partial_strips",
-            WriteStorage::Strips {
-                rows_per_strip: Some(3),
-            },
-        ),
-        (
-            "partial_tiles",
-            WriteStorage::Tiles {
-                width: 4,
-                height: 4,
-            },
-        ),
-    ];
-
-    let planars = [
-        ("chunky", PlanarConfiguration::Chunky),
-        ("planar", PlanarConfiguration::Planar),
-    ];
 
     let mut compressions = vec![
         ("uncompressed", EncodeCompression::Uncompressed),
@@ -159,44 +174,39 @@ fn full_matrix_round_trip_all_layouts_types_storages_and_codecs() {
     compressions.push(("zstd", EncodeCompression::Zstd { level: 1 }));
 
     for (img_label, image, is_float) in &images {
-        for (storage_label, storage) in storages {
-            for (planar_label, planar) in planars {
-                for (comp_label, compression) in &compressions {
-                    let predictors: &[(&str, Predictor)] =
-                        if *compression == EncodeCompression::Uncompressed {
-                            &[("none", Predictor::None)]
-                        } else if *is_float {
-                            &[
-                                ("none", Predictor::None),
-                                ("fp", Predictor::FloatingPoint { byte_stride: 1 }),
-                            ]
-                        } else {
-                            &[
-                                ("none", Predictor::None),
-                                ("horiz", Predictor::HorizontalInteger),
-                            ]
-                        };
+        for (comp_label, compression) in &compressions {
+            let predictors: &[(&str, Predictor)] =
+                if *compression == EncodeCompression::Uncompressed {
+                    &[("none", Predictor::None)]
+                } else if *is_float {
+                    &[
+                        ("none", Predictor::None),
+                        ("fp", Predictor::FloatingPoint { byte_stride: 1 }),
+                    ]
+                } else {
+                    &[
+                        ("none", Predictor::None),
+                        ("horiz", Predictor::HorizontalInteger),
+                    ]
+                };
 
-                    for (pred_label, predictor) in predictors {
-                        let case = format!(
-                            "{img_label}/{storage_label}/{planar_label}/{comp_label}/{pred_label}"
-                        );
-                        let options = TiffWriteOptions::default()
-                            .with_compression(*compression)
-                            .with_storage(storage)
-                            .with_planar_configuration(planar)
-                            .with_predictor(*predictor);
+            for (pred_label, predictor) in predictors {
+                let case =
+                    format!("{img_label}/{storage_label}/{planar_label}/{comp_label}/{pred_label}");
+                let options = TiffWriteOptions::default()
+                    .with_compression(*compression)
+                    .with_storage(storage)
+                    .with_planar_configuration(planar)
+                    .with_predictor(*predictor);
 
-                        let mut buf = Cursor::new(Vec::new());
-                        image
-                            .write_to(&mut buf, &options)
-                            .unwrap_or_else(|e| panic!("write failed for {case}: {e}"));
+                let mut buf = Cursor::new(Vec::new());
+                image
+                    .write_to(&mut buf, &options)
+                    .unwrap_or_else(|e| panic!("write failed for {case}: {e}"));
 
-                        let decoded = TiffImage::from_bytes(buf.get_ref())
-                            .unwrap_or_else(|e| panic!("read failed for {case}: {e}"));
-                        assert_tiff_image_bit_eq(&decoded, image, &case);
-                    }
-                }
+                let decoded = TiffImage::from_bytes(buf.get_ref())
+                    .unwrap_or_else(|e| panic!("read failed for {case}: {e}"));
+                assert_tiff_image_bit_eq(&decoded, image, &case);
             }
         }
     }

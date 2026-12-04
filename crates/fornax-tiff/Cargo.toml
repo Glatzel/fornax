@@ -26,3 +26,4 @@ strum.workspace = true
 [dev-dependencies]
 fornax-devtool.workspace = true
 image = { workspace = true, features = ["tiff"] }
+rstest.workspace = true
