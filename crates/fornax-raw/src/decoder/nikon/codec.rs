@@ -1479,7 +1479,16 @@ mod lossless_tests {
     #[case(5)]
     #[case(6)]
     #[case(7)]
+    #[case(8)]
+    #[case(9)]
+    #[case(10)]
+    #[case(11)]
+    #[case(12)]
+    #[case(13)]
+    #[case(14)]
+    #[case(15)]
     fn speculative_kernel_preserves_bit_flip_results_or_falls_back(#[case] partition: usize) {
+        const BIT_FLIP_PARTITIONS: usize = 16;
         let tree = NikonTreeId::Lossless12;
         let init = [[17, 29], [43, 71]];
         let samples = (0..257 * 17)
@@ -1488,7 +1497,7 @@ mod lossless_tests {
         let source = encode_image(&samples, tree, init, 257, 17);
         let curve: Vec<u16> = identity_curve(12);
         for (position, bit) in (0..source.len() * 8).step_by(37).enumerate() {
-            if position % 8 != partition {
+            if position % BIT_FLIP_PARTITIONS != partition {
                 continue;
             }
             let mut corrupt = source.clone();

@@ -859,6 +859,8 @@ where
 mod tests {
     use std::num::NonZeroU8;
 
+    use rstest::rstest;
+
     use super::*;
     use crate::demosaic::LazyDemosaic;
 
@@ -885,55 +887,59 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn uniform_and_colored_constants_are_preserved_everywhere() -> mischief::Result<()> {
-        for pattern in BayerPattern::ALL {
-            for mode in [
-                LmmseMode::Basic,
-                LmmseMode::Median,
-                LmmseMode::ThreeMedians,
-                LmmseMode::Refine(NonZeroU8::new(1).unwrap()),
-            ] {
-                for value in [-0.25_f32, 0.0_f32, 0.25_f32, 4.0_f32] {
-                    let image = MonoImage::from_raw(32, 32, vec![value; 32 * 32]).unwrap();
-                    let output = DemosaicLmmse
-                        .lazy_with_options(
-                            &image,
-                            pattern,
-                            LmmseOptions {
-                                mode,
-                                tile_size: LmmseOptions::DEFAULT_TILE_SIZE,
-                            },
-                        )?
-                        .collect();
-                    assert!(
-                        output
-                            .as_raw()
-                            .iter()
-                            .all(|sample| (*sample - value).abs() < 1.0e-5),
-                        "{pattern} {mode:?} failed at {value}"
-                    );
-                }
+    #[rstest]
+    #[case(BayerPattern::RGGB)]
+    #[case(BayerPattern::BGGR)]
+    #[case(BayerPattern::GRBG)]
+    #[case(BayerPattern::GBRG)]
+    fn uniform_and_colored_constants_are_preserved_everywhere(
+        #[case] pattern: BayerPattern,
+    ) -> mischief::Result<()> {
+        for mode in [
+            LmmseMode::Basic,
+            LmmseMode::Median,
+            LmmseMode::ThreeMedians,
+            LmmseMode::Refine(NonZeroU8::new(1).unwrap()),
+        ] {
+            for value in [-0.25_f32, 0.0_f32, 0.25_f32, 4.0_f32] {
+                let image = MonoImage::from_raw(32, 32, vec![value; 32 * 32]).unwrap();
+                let output = DemosaicLmmse
+                    .lazy_with_options(
+                        &image,
+                        pattern,
+                        LmmseOptions {
+                            mode,
+                            tile_size: LmmseOptions::DEFAULT_TILE_SIZE,
+                        },
+                    )?
+                    .collect();
+                assert!(
+                    output
+                        .as_raw()
+                        .iter()
+                        .all(|sample| (*sample - value).abs() < 1.0e-5),
+                    "{pattern} {mode:?} failed at {value}"
+                );
             }
+        }
 
-            let colored = (0..32_u32)
-                .flat_map(|y| {
-                    (0..32_u32).map(move |x| match channel(pattern, x, y) {
-                        RED => -0.25_f64,
-                        GREEN => 0.5_f64,
-                        _ => 2.25_f64,
-                    })
+        let colored = (0..32_u32)
+            .flat_map(|y| {
+                (0..32_u32).map(move |x| match channel(pattern, x, y) {
+                    RED => -0.25_f64,
+                    GREEN => 0.5_f64,
+                    _ => 2.25_f64,
                 })
-                .collect();
-            let image = MonoImage::from_raw(32, 32, colored).unwrap();
-            let output = DemosaicLmmse.lazy(&image, pattern)?.collect();
-            for y in 0..32_u32 {
-                for x in 0..32_u32 {
-                    let px = output.get_pixel(x, y).0;
-                    assert!((px[0] + 0.25).abs() < 1.0e-11, "{pattern} R at ({x},{y})");
-                    assert!((px[1] - 0.5).abs() < 1.0e-11, "{pattern} G at ({x},{y})");
-                    assert!((px[2] - 2.25).abs() < 1.0e-11, "{pattern} B at ({x},{y})");
-                }
+            })
+            .collect();
+        let image = MonoImage::from_raw(32, 32, colored).unwrap();
+        let output = DemosaicLmmse.lazy(&image, pattern)?.collect();
+        for y in 0..32_u32 {
+            for x in 0..32_u32 {
+                let px = output.get_pixel(x, y).0;
+                assert!((px[0] + 0.25).abs() < 1.0e-11, "{pattern} R at ({x},{y})");
+                assert!((px[1] - 0.5).abs() < 1.0e-11, "{pattern} G at ({x},{y})");
+                assert!((px[2] - 2.25).abs() < 1.0e-11, "{pattern} B at ({x},{y})");
             }
         }
         Ok(())

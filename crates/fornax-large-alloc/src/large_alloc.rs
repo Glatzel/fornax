@@ -248,19 +248,34 @@ mod tests {
     }
 
     #[test]
-    fn zeroed_samples_support_every_decoded_scalar_with_exact_capacity() {
+    fn zeroed_samples_support_small_scalars_with_exact_capacity() {
         let _guard = TEST_LOCK.lock().unwrap();
         assert_zeroed_samples_are_fillable::<u16>(0);
-        assert_zeroed_samples_are_fillable::<u16>(
-            LARGE_ALLOCATION_THRESHOLD_BYTES / size_of::<u16>() - 1,
-        );
-        assert_zeroed_samples_are_fillable::<u16>(
-            LARGE_ALLOCATION_THRESHOLD_BYTES / size_of::<u16>() + 1,
-        );
-        assert_zeroed_samples_are_fillable::<u8>(LARGE_ALLOCATION_THRESHOLD_BYTES + 1);
         assert_zeroed_samples_are_fillable::<u32>(1);
         assert_zeroed_samples_are_fillable::<f32>(1);
         assert_zeroed_samples_are_fillable::<f64>(1);
+    }
+
+    #[test]
+    fn zeroed_samples_support_u16_below_large_page_threshold() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_zeroed_samples_are_fillable::<u16>(
+            LARGE_ALLOCATION_THRESHOLD_BYTES / size_of::<u16>() - 1,
+        );
+    }
+
+    #[test]
+    fn zeroed_samples_support_u16_above_large_page_threshold() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_zeroed_samples_are_fillable::<u16>(
+            LARGE_ALLOCATION_THRESHOLD_BYTES / size_of::<u16>() + 1,
+        );
+    }
+
+    #[test]
+    fn zeroed_samples_support_u8_above_large_page_threshold() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_zeroed_samples_are_fillable::<u8>(LARGE_ALLOCATION_THRESHOLD_BYTES + 1);
     }
 
     #[test]

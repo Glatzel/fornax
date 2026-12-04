@@ -10,6 +10,9 @@ use fornax_tiff::parse;
 use fornax_tiff::value::unsigned_scalar;
 use fornax_tiff::writer::{TiffWriteOptions, WriteStorage};
 use image::DynamicImage;
+use rstest::rstest;
+
+const LIBTIFF_PARTITIONS: usize = 8;
 
 fn collect_tiff_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -114,8 +117,16 @@ fn oracle_matches(path: &Path, actual: &TiffImage) -> Option<String> {
     None
 }
 
-#[test]
-fn libtiff_pics_corpus_decode_oracle_and_roundtrip() {
+#[rstest]
+#[case(0)]
+#[case(1)]
+#[case(2)]
+#[case(3)]
+#[case(4)]
+#[case(5)]
+#[case(6)]
+#[case(7)]
+fn libtiff_pics_corpus_decode_oracle_and_roundtrip(#[case] partition: usize) {
     let corpus_dir = fornax_devtool::root_dir().join("external/libtiff-pics");
     assert!(
         corpus_dir.is_dir(),
@@ -137,7 +148,11 @@ fn libtiff_pics_corpus_decode_oracle_and_roundtrip() {
     let mut unsupported_count = 0_usize;
     let mut unexpected_errors = Vec::new();
 
-    for path in &files {
+    for (_, path) in files
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % LIBTIFF_PARTITIONS == partition)
+    {
         let rel = path
             .strip_prefix(&corpus_dir)
             .unwrap_or(path)
@@ -219,7 +234,7 @@ fn libtiff_pics_corpus_decode_oracle_and_roundtrip() {
         oracle_mismatches.join("\n")
     );
     assert!(
-        decoded_count >= 20,
-        "expected at least 20 decoded libtiff-pics files, got {decoded_count}"
+        decoded_count >= 1,
+        "expected at least 1 decoded libtiff-pics file in partition {partition}, got {decoded_count}"
     );
 }

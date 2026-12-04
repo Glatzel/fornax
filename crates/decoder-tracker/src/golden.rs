@@ -622,32 +622,33 @@ const fn raw_sample_type(raw: &RawMosaic) -> &'static str {
 
 pub(crate) fn raw_sha256(raw: &RawMosaic) -> String {
     match raw {
-        RawMosaic::U8(image) => hash_samples(
+        RawMosaic::U8(image) => hash_pod_le_samples(
             RAW_DOMAIN,
             "u8",
             image.dimensions(),
-            image.as_raw().iter().flat_map(|value| value.to_le_bytes()),
+            image.as_raw(),
+            u8::to_le_bytes,
         ),
-        RawMosaic::U16(image) => hash_samples(
+        RawMosaic::U16(image) => hash_pod_le_samples(
             RAW_DOMAIN,
             "u16",
             image.dimensions(),
-            image.as_raw().iter().flat_map(|value| value.to_le_bytes()),
+            image.as_raw(),
+            u16::to_le_bytes,
         ),
-        RawMosaic::U32(image) => hash_samples(
+        RawMosaic::U32(image) => hash_pod_le_samples(
             RAW_DOMAIN,
             "u32",
             image.dimensions(),
-            image.as_raw().iter().flat_map(|value| value.to_le_bytes()),
+            image.as_raw(),
+            u32::to_le_bytes,
         ),
-        RawMosaic::F32(image) => hash_samples(
+        RawMosaic::F32(image) => hash_pod_le_samples(
             RAW_DOMAIN,
             "f32",
             image.dimensions(),
-            image
-                .as_raw()
-                .iter()
-                .flat_map(|value| value.to_bits().to_le_bytes()),
+            image.as_raw(),
+            |value| value.to_bits().to_le_bytes(),
         ),
     }
 }
@@ -655,34 +656,52 @@ pub(crate) fn raw_sha256(raw: &RawMosaic) -> String {
 fn cropped_sha256(image: &MonoImage<f32>) -> String {
     let sample_count = usize::try_from(u64::from(image.width()) * u64::from(image.height()))
         .expect("u32 image dimensions fit usize");
-    hash_samples(
+    let len = sample_count.min(image.as_raw().len());
+    hash_pod_le_samples(
         CROPPED_DOMAIN,
         "f32",
         image.dimensions(),
-        image
-            .as_raw()
-            .iter()
-            .take(sample_count)
-            .flat_map(|value| value.to_bits().to_le_bytes()),
+        &image.as_raw()[..len],
+        |value| value.to_bits().to_le_bytes(),
     )
 }
 
-fn hash_samples<I>(
+fn hash_pod_le_samples<T, const N: usize>(
     domain: &[u8],
     sample_type: &str,
     (width, height): (u32, u32),
-    samples: I,
+    samples: &[T],
+    to_le_bytes: fn(T) -> [u8; N],
 ) -> String
 where
-    I: IntoIterator<Item = u8>,
+    T: bytemuck::NoUninit + Copy,
 {
     let mut hash = Sha256::new();
     update_bytes(&mut hash, domain);
     update_bytes(&mut hash, sample_type.as_bytes());
     hash.update(width.to_le_bytes());
     hash.update(height.to_le_bytes());
-    for byte in samples {
-        hash.update([byte]);
+    #[cfg(target_endian = "little")]
+    {
+        let _ = to_le_bytes;
+        hash.update(bytemuck::cast_slice(samples));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0_u8; 8192];
+        let mut len = 0;
+        for &value in samples {
+            let bytes = to_le_bytes(value);
+            if len + N > buf.len() {
+                hash.update(&buf[..len]);
+                len = 0;
+            }
+            buf[len..len + N].copy_from_slice(&bytes);
+            len += N;
+        }
+        if len > 0 {
+            hash.update(&buf[..len]);
+        }
     }
     hex::encode(hash.finalize())
 }
@@ -823,4 +842,92 @@ fn update_signed_big_tagged_pair(hash: &mut Sha256, tag: &[u8], numerator: i64, 
 fn update_bytes(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    fn reference_hash<I>(
+        domain: &[u8],
+        sample_type: &str,
+        (width, height): (u32, u32),
+        samples: I,
+    ) -> String
+    where
+        I: IntoIterator<Item = u8>,
+    {
+        let mut hash = Sha256::new();
+        update_bytes(&mut hash, domain);
+        update_bytes(&mut hash, sample_type.as_bytes());
+        hash.update(width.to_le_bytes());
+        hash.update(height.to_le_bytes());
+        for byte in samples {
+            hash.update([byte]);
+        }
+        hex::encode(hash.finalize())
+    }
+
+    #[test]
+    fn bulk_pod_hash_matches_byte_by_byte_reference() {
+        let u8_img = MonoImage::from_raw(3, 2, vec![1_u8, 2, 3, 4, 250, 255]).unwrap();
+        assert_eq!(
+            raw_sha256(&RawMosaic::U8(u8_img.clone())),
+            reference_hash(
+                RAW_DOMAIN,
+                "u8",
+                (3, 2),
+                u8_img.as_raw().iter().flat_map(|v| v.to_le_bytes())
+            )
+        );
+
+        let u16_img = MonoImage::from_raw(2, 2, vec![0_u16, 0x1234, 0xabcd, 0xffff]).unwrap();
+        assert_eq!(
+            raw_sha256(&RawMosaic::U16(u16_img.clone())),
+            reference_hash(
+                RAW_DOMAIN,
+                "u16",
+                (2, 2),
+                u16_img.as_raw().iter().flat_map(|v| v.to_le_bytes())
+            )
+        );
+
+        let u32_img = MonoImage::from_raw(2, 1, vec![0x0102_0304_u32, 0xdead_beef]).unwrap();
+        assert_eq!(
+            raw_sha256(&RawMosaic::U32(u32_img.clone())),
+            reference_hash(
+                RAW_DOMAIN,
+                "u32",
+                (2, 1),
+                u32_img.as_raw().iter().flat_map(|v| v.to_le_bytes())
+            )
+        );
+
+        let f32_img =
+            MonoImage::from_raw(2, 2, vec![0.0_f32, -0.0_f32, 1.5_f32, -42.25_f32]).unwrap();
+        assert_eq!(
+            raw_sha256(&RawMosaic::F32(f32_img.clone())),
+            reference_hash(
+                RAW_DOMAIN,
+                "f32",
+                (2, 2),
+                f32_img
+                    .as_raw()
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+            )
+        );
+        assert_eq!(
+            cropped_sha256(&f32_img),
+            reference_hash(
+                CROPPED_DOMAIN,
+                "f32",
+                (2, 2),
+                f32_img
+                    .as_raw()
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+            )
+        );
+    }
 }
