@@ -134,7 +134,7 @@ pub enum ByteOrder {
 
 /// TIFF parsing or writing failure.
 #[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
-#[diagnosis(display, error, code = "fornax::tiff::error")]
+#[diagnosis(display, error)]
 pub struct TiffError(#[diagnosis(description)] Box<str>);
 
 impl TiffError {

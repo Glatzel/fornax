@@ -177,24 +177,27 @@ fn renders_16bit_tiff_and_preview_jpeg() {
 }
 
 #[test]
-fn cli_error_into_report_preserves_code_help_and_foreign_source() {
+fn cli_error_into_report_preserves_metadata_and_foreign_source() {
     let missing = tempdir().unwrap().path().join("missing.toml");
     let error = CliError::Config(ConfigError::Read {
         path: missing,
         source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
     });
     let report = error.into_report();
-    assert_eq!(report.error().code(), Some("fornax::cli::config_read"));
+    assert_eq!(report.error().code(), None);
+    assert!(
+        report
+            .error()
+            .description()
+            .contains("reading configuration")
+    );
     assert!(report.downcast_ref::<std::io::Error>().is_some());
 
     let unsupported = CliError::Config(ConfigError::Unsupported {
         path: "config.yaml".into(),
     })
     .into_report();
-    assert_eq!(
-        unsupported.error().code(),
-        Some("fornax::cli::config_unsupported")
-    );
+    assert_eq!(unsupported.error().code(), None);
     assert!(unsupported.error().help().is_some());
 
     let discovery = CliError::Discovery(DiscoveryError::ReadDirectory {
@@ -202,9 +205,6 @@ fn cli_error_into_report_preserves_code_help_and_foreign_source() {
         source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing directory"),
     })
     .into_report();
-    assert_eq!(
-        discovery.error().code(),
-        Some("fornax::cli::read_directory")
-    );
+    assert_eq!(discovery.error().code(), None);
     assert!(discovery.downcast_ref::<std::io::Error>().is_some());
 }

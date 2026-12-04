@@ -159,10 +159,7 @@ pub enum ConfigParseError {
 #[derive(Debug, IDiagnosis)]
 #[diagnosis(display, error)]
 pub enum ConfigError {
-    #[diagnosis(
-        description = "reading configuration {path:?} failed",
-        code = "fornax::cli::config_read"
-    )]
+    #[diagnosis(description = "reading configuration {path:?} failed")]
     Read {
         path: PathBuf,
         #[diagnosis(source(foreign))]
@@ -170,14 +167,10 @@ pub enum ConfigError {
     },
     #[diagnosis(
         description = "configuration {path:?} must use a .toml or .json extension",
-        code = "fornax::cli::config_unsupported",
         help = "use a .toml or .json configuration file"
     )]
     Unsupported { path: PathBuf },
-    #[diagnosis(
-        description = "parsing configuration {path:?} failed",
-        code = "fornax::cli::config_parse"
-    )]
+    #[diagnosis(description = "parsing configuration {path:?} failed")]
     Parse {
         path: PathBuf,
         #[diagnosis(source)]
@@ -185,25 +178,21 @@ pub enum ConfigError {
     },
     #[diagnosis(
         description = "at least one input file or directory is required",
-        code = "fornax::cli::missing_input",
         help = "pass at least one RAW file or directory or set `inputs` in the config file"
     )]
     MissingInput,
     #[diagnosis(
         description = "jobs must be greater than zero",
-        code = "fornax::cli::zero_jobs",
         help = "set --jobs to 1 or greater"
     )]
     ZeroJobs,
     #[diagnosis(
         description = "JPEG quality must be within 1..=100",
-        code = "fornax::cli::invalid_jpeg_quality",
         help = "set --jpeg-quality between 1 and 100"
     )]
     InvalidJpegQuality,
     #[diagnosis(
         description = "unknown demosaic algorithm {0:?}",
-        code = "fornax::cli::unknown_demosaic",
         help = "supported algorithms: linear, ppg, rcd, lmmse, amaze, dht, vng, vng4"
     )]
     UnknownDemosaic(String),

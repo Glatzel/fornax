@@ -51,12 +51,7 @@ where
             .collect(),
     )
     .ok_or_else(|| {
-        mischief::mischief!(
-            "f32 plane dimensions {}x{} are inconsistent",
-            width,
-            height,
-            code = "fornax::devtool::invalid_dimensions"
-        )
+        mischief::mischief!("f32 plane dimensions {}x{} are inconsistent", width, height)
     })?
     .save(path)
     .into_mischief()

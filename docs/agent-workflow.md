@@ -39,11 +39,14 @@ GIT_LFS_SKIP_SMUDGE=1 git -c filter.lfs.required=false \
   submodule update --init external/raw.pixls.us
 ```
 
-`scripts/agent-validation.sh` runs `git diff --check`, `check-doc-links.py`,
-fixture setup, `decoder-tracker` manifest/golden/DuckDB checks, workspace and
-codec tests, nightly rustfmt, rustdoc, clippy, and benchmark compilation.
-Use `--fix` for rustfmt/clippy fixes, `--docs-only` for docs-only changes.
-Golden RAW payload hashes are validated in CI, not routine local runs.
+`scripts/agent-validation.sh` runs slim, offline, change-scoped validation by
+default (`git diff --check`, `check-doc-links.py`, and `fmt`/`clippy`/`test --lib --bins --tests`
+on changed crates, without network/submodule fetches or benchmark compilation).
+Use `--fix` for rustfmt/clippy fixes, `--full` for workspace-wide checks
+(adding `rustdoc`, doctests, `--no-default-features` checks, and local
+`decoder-tracker` checks when the corpus pointer tree is present), and
+`--docs-only` for docs-only changes. Benchmarks, LFS fixtures, and golden RAW
+payload hashes run in CI (or on demand locally).
 
 Wrap noisy benchmarks/probes (`--tail N` sets tail lines, `FORNAX_AGENT_LOG_DIR`
 sets log dir):
