@@ -36,11 +36,15 @@ Support conventional 2x2 RGB Bayer only; do not claim X-Trans or other CFAs.
 ```bash
 scripts/agent-validation.sh
 scripts/agent-validation.sh --fix
+scripts/agent-validation.sh --full
 scripts/agent-validation.sh --docs-only
 ```
 
-- Use `--docs-only` for docs/context-only changes. Never run Markdown lint
-  locally. Also run task-specific checks and record commands and outcomes.
+- Default runs slim, offline, change-scoped checks (`git diff --check`,
+  `check-doc-links.py`, `fmt`, `clippy`, and unit/integration tests on changed
+  crates). Use `--full` for workspace-wide checks including rustdoc and
+  doctests; use `--docs-only` for docs/context-only changes. Never run Markdown
+  lint locally. Also run task-specific checks and record commands and outcomes.
 - Wrap noisy probes with `scripts/agent-run.sh -- <command>` (`target/agent-logs/`).
 - In linked worktrees, hard-link reusable `external/` fixtures with
   `rsync --link-dest` (read-only) and init `external/raw.pixls.us` pointer-only.

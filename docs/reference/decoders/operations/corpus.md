@@ -214,8 +214,10 @@ slow for routine local verification and CI. `hash` materializes only the
 selected LFS payloads. A failed decode aborts without writing a partial CSV.
 The golden manifest and hashes are generated data and must not be hand-edited.
 The CI `golden` job is the routine materialized-hash gate. Local
-`scripts/agent-validation.sh` runs structural `golden-check` only, so it does
-not fetch every golden payload.
+`scripts/agent-validation.sh` runs structural `golden-check` only when
+`decoder-tracker` changed (or `--full` is passed) and the local corpus pointer
+tree is already present; it never initializes submodules or fetches LFS
+payloads automatically.
 
 Audit golden coverage without changing the golden set:
 
@@ -453,6 +455,8 @@ canonical CSV, DuckDB merge completeness, DuckDB diff classification, partial
 upsert, canonical golden hashes, golden diff reporting, and manifest pointer
 checks.
 
-`scripts/agent-validation.sh` initializes only the corpus pointer metadata when
-needed, runs `manifest --check`, and runs the DuckDB aggregation tests through
-the tracker environment; it never fetches a RAW payload.
+`scripts/agent-validation.sh` never initializes submodules or fetches RAW
+payloads. When `decoder-tracker` changes (or `--full` is passed) and
+`external/raw.pixls.us/filelist.sha256` exists locally, it runs `manifest --check`
+and `golden-check`, and runs the DuckDB pytest suite when
+`crates/decoder-tracker/scripts/` changes (or `--full`).

@@ -232,10 +232,8 @@ pub enum TiffIoError {
     #[diagnosis(transparent(foreign))]
     Io(#[diagnosis(from)] std::io::Error),
     /// Malformed or inconsistent TIFF image metadata.
-    #[diagnosis(code = "fornax::tiff::invalid")]
     Invalid(#[diagnosis(description)] Box<str>),
     /// Recognized TIFF feature outside the supported image IO scope.
-    #[diagnosis(code = "fornax::tiff::unsupported")]
     Unsupported(#[diagnosis(description)] Box<str>),
 }
 

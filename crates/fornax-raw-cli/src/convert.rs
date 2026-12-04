@@ -84,7 +84,6 @@ impl CliError {
             Self::Discovery(error) => error.into_report(),
             Self::WorkerPool(message) => mischief::Report::new(
                 mischief::MischiefError::builder(format!("creating worker pool failed: {message}"))
-                    .code("fornax::cli::worker_pool")
                     .build(),
             ),
         }
@@ -152,7 +151,7 @@ impl IDiagnosis for CliError {
         match self {
             Self::Config(error) => error.code(),
             Self::Discovery(error) => error.code(),
-            Self::WorkerPool(_) => Some("fornax::cli::worker_pool"),
+            Self::WorkerPool(_) => None,
         }
     }
 
@@ -190,7 +189,6 @@ enum OutputError {
     Image(#[diagnosis(from)] image::ImageError),
     #[diagnosis(transparent(foreign))]
     Json(#[diagnosis(from)] serde_json::Error),
-    #[diagnosis(code = "fornax::cli::output_message")]
     Message(#[diagnosis(description)] Box<str>),
 }
 
@@ -199,19 +197,13 @@ enum OutputError {
 enum ConvertError {
     #[diagnosis(transparent)]
     Raw(#[diagnosis(from)] RawError),
-    #[diagnosis(
-        description = "creating output directory {path:?} failed",
-        code = "fornax::cli::output_directory"
-    )]
+    #[diagnosis(description = "creating output directory {path:?} failed")]
     OutputDirectory {
         path: PathBuf,
         #[diagnosis(source(foreign))]
         source: std::io::Error,
     },
-    #[diagnosis(
-        description = "writing output {path:?} failed",
-        code = "fornax::cli::write_output"
-    )]
+    #[diagnosis(description = "writing output {path:?} failed")]
     Output {
         path: PathBuf,
         #[diagnosis(source)]

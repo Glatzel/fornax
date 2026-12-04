@@ -291,10 +291,7 @@ impl SampleBuffer {
 #[non_exhaustive]
 pub enum SampleBufferError {
     /// The sample count for the requested dimensions does not fit `usize`.
-    #[diagnosis(
-        description = "sample count for {width}x{height} overflows usize",
-        code = "fornax::codec::sample_count_overflow"
-    )]
+    #[diagnosis(description = "sample count for {width}x{height} overflows usize")]
     SampleCountOverflow {
         /// Requested image width.
         width: u32,
@@ -303,8 +300,7 @@ pub enum SampleBufferError {
     },
     /// The number of provided samples does not match the dimensions.
     #[diagnosis(
-        description = "sample buffer has {actual} samples; {width}x{height} requires {expected} samples",
-        code = "fornax::codec::sample_count_mismatch"
+        description = "sample buffer has {actual} samples; {width}x{height} requires {expected} samples"
     )]
     SampleCountMismatch {
         /// Requested image width.
@@ -317,10 +313,7 @@ pub enum SampleBufferError {
         actual: usize,
     },
     /// The requested dimensions cannot form an image buffer.
-    #[diagnosis(
-        description = "image dimensions {width}x{height} are invalid",
-        code = "fornax::codec::invalid_dimensions"
-    )]
+    #[diagnosis(description = "image dimensions {width}x{height} are invalid")]
     InvalidDimensions {
         /// Requested image width.
         width: u32,
