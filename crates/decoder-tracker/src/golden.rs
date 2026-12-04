@@ -685,7 +685,7 @@ where
     {
         let _ = to_le_bytes;
         hash.update(bytemuck::cast_slice(samples));
-    }
+    };
     #[cfg(not(target_endian = "little"))]
     {
         let mut buf = [0_u8; 8192];
