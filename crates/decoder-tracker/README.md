@@ -2,7 +2,7 @@
 
 <!-- decoder-tracker-badge:start -->
 
-[![RAW corpus: 998/2020 passed](https://img.shields.io/badge/raw.pixls.us_corpus_pass-998%2F2020-orange)](data/baseline.csv)
+[![RAW corpus: 1105/2020 passed](https://img.shields.io/badge/raw.pixls.us_corpus_pass-1105%2F2020-orange)](data/baseline.csv)
 
 | Vendor | Format | Status |
 | --- | --- | ---: |
@@ -14,7 +14,7 @@
 | Autel Robotics | DNG | 1/1 |
 | Blackmagic | DNG | 6/9 |
 | Blackmagic Design | DNG | 1/1 |
-| Canon | CR2 | 0/142 |
+| Canon | CR2 | 107/142 |
 | Canon | CR3 | 28/110 |
 | Canon | CRW | 0/51 |
 | Canon | DNG | 52/53 |
