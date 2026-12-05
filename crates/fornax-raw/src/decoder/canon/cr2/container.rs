@@ -486,14 +486,14 @@ fn unsigned_scalar_opt(value: Option<&Value>) -> Result<Option<u32>, DecodeError
 }
 
 fn unsigned_scalar(value: &Value) -> Result<u32, DecodeError> {
-    value
+    let v = value
         .clone()
         .into_u64_vec()
         .map_err(|_| invalid("Canon CR2 tag is not an unsigned integer"))?
         .into_iter()
         .next()
-        .ok_or_else(|| invalid("Canon CR2 integer tag is empty"))
-        .and_then(|v| u32::try_from(v).map_err(|_| invalid("Canon CR2 tag value exceeds u32")))
+        .ok_or_else(|| invalid("Canon CR2 integer tag is empty"))?;
+    u32::try_from(v).map_err(|_| invalid("Canon CR2 tag value exceeds u32"))
 }
 
 fn unsigned_vec_value(value: &Value) -> Result<Vec<u32>, DecodeError> {

@@ -16,7 +16,7 @@ pub struct Cr2Profile {
 }
 
 pub fn profile_for_model(model: Option<&str>) -> Cr2Profile {
-    let key = model.map(normalize_model).unwrap_or_default();
+    let key = model.map_or_default(normalize_model);
     let cfa = match key.as_str() {
         "CANON EOS 50D"
         | "CANON EOS 60D"

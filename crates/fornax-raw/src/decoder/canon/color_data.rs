@@ -86,7 +86,7 @@ fn parse_single_tiff_ifd(block: &[u8]) -> Result<fornax_tiff::Directory, DecodeE
         .map_err(|error| invalid(format!("parsing CTMD maker note failed: {error}")))
 }
 
-pub(crate) fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
+pub fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
     let data = color_data_words(value)?;
     match data.len() {
         582 => {
