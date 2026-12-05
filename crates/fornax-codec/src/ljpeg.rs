@@ -14,6 +14,7 @@ use crate::{CodecError, Predictor, SampleBuffer};
 const MARKER_PREFIX: u8 = 0xff;
 const MARKER_SOF3: u8 = 0xc3;
 const MARKER_DHT: u8 = 0xc4;
+const MARKER_DQT: u8 = 0xdb;
 const MARKER_SOI: u8 = 0xd8;
 const MARKER_EOI: u8 = 0xd9;
 const MARKER_SOS: u8 = 0xda;
@@ -933,6 +934,101 @@ struct ParsedJpeg<'a> {
     entropy: &'a [u8],
 }
 
+/// Parsed metadata from a lossless JPEG (`SOF3`) frame and scan header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LjpegHeader {
+    pub frame_width: usize,
+    pub frame_height: usize,
+    pub precision: u8,
+    pub components: usize,
+    pub predictor: u8,
+    pub point_transform: u8,
+    /// Raw `(h << 4) | v` sampling factor byte for each component
+    /// (`0..components`).
+    pub sampling_factors: [u8; 4],
+}
+
+/// Inspects a lossless JPEG (`SOF3`) frame and scan header without decoding
+/// Huffman tables or entropy samples.
+///
+/// Unlike [`decode`] and [`decode_interleaved`], this preserves non-`0x11`
+/// component sampling factors in [`LjpegHeader::sampling_factors`] so callers
+/// can classify subsampled streams separately.
+///
+/// # Errors
+///
+/// Returns an error when the stream is truncated, malformed, uses restart
+/// intervals (`DRI`), contains lossy `DQT` markers, or has an invalid `SOF3`
+/// or `SOS` segment.
+pub fn inspect_header(source: &[u8]) -> Result<LjpegHeader, String> {
+    let mut header = HeaderReader::new(source);
+    if header.marker()? != MARKER_SOI {
+        return Err("lossless JPEG stream does not start with SOI".to_owned());
+    }
+
+    let mut frame: Option<(Frame, [u8; 4])> = None;
+    let (predictor, point_transform) = loop {
+        let marker = header.marker()?;
+        match marker {
+            MARKER_SOF3 => frame = Some(parse_frame_raw(&mut header)?),
+            MARKER_DHT => {
+                let length = usize::from(header.u16()?);
+                if length < 2 {
+                    return Err("lossless JPEG DHT length is invalid".to_owned());
+                }
+                header.take(length - 2)?;
+            }
+            MARKER_DRI => {
+                return Err("lossless JPEG restart intervals are unsupported".to_owned());
+            }
+            MARKER_DQT => {
+                return Err("lossy JPEG DQT marker is unsupported".to_owned());
+            }
+            MARKER_SOS => {
+                let (frame, _) = frame
+                    .as_mut()
+                    .ok_or_else(|| "lossless JPEG SOS appears before SOF3".to_owned())?;
+                break parse_scan(&mut header, frame)?;
+            }
+            MARKER_EOI => {
+                return Err("lossless JPEG reached EOI before SOS".to_owned());
+            }
+            MARKER_PREFIX | MARKER_SOI => {
+                return Err(format!(
+                    "lossless JPEG contains unexpected marker 0x{marker:02x}"
+                ));
+            }
+            _ => {
+                let length = usize::from(header.u16()?);
+                if length < 2 {
+                    return Err("lossless JPEG segment length is invalid".to_owned());
+                }
+                header.take(length - 2)?;
+            }
+        }
+    };
+
+    let (frame, sampling_factors) = frame.expect("SOF3 is parsed before the scan starts");
+    if !(1..=7).contains(&predictor) {
+        return Err(format!(
+            "lossless JPEG predictor {predictor} is unsupported"
+        ));
+    }
+    if point_transform >= frame.precision {
+        return Err("lossless JPEG point transform is invalid".to_owned());
+    }
+
+    Ok(LjpegHeader {
+        frame_width: frame.width,
+        frame_height: frame.height,
+        precision: frame.precision,
+        components: frame.components.len(),
+        predictor,
+        point_transform,
+        sampling_factors,
+    })
+}
+
 pub fn decode_interleaved(
     source: &[u8],
     expected_precision: u8,
@@ -1591,6 +1687,18 @@ fn reshape_scan_into(
 }
 
 fn parse_frame(header: &mut HeaderReader<'_>) -> Result<Frame, String> {
+    let (frame, sampling_factors) = parse_frame_raw(header)?;
+    for &sampling in &sampling_factors[..frame.components.len()] {
+        if sampling != 0x11 {
+            return Err(format!(
+                "lossless JPEG sampling {sampling:#04x} is unsupported"
+            ));
+        }
+    }
+    Ok(frame)
+}
+
+fn parse_frame_raw(header: &mut HeaderReader<'_>) -> Result<(Frame, [u8; 4]), String> {
     let length = usize::from(header.u16()?);
     let precision = header.u8()?;
     let height = usize::from(header.u16()?);
@@ -1614,27 +1722,27 @@ fn parse_frame(header: &mut HeaderReader<'_>) -> Result<Frame, String> {
     }
 
     let mut components = Vec::with_capacity(component_count);
-    for _ in 0..component_count {
+    let mut sampling_factors = [0_u8; 4];
+    for slot in sampling_factors.iter_mut().take(component_count) {
         let id = header.u8()?;
         let sampling = header.u8()?;
         let _quantization = header.u8()?;
-        if sampling != 0x11 {
-            return Err(format!(
-                "lossless JPEG sampling {sampling:#04x} is unsupported"
-            ));
-        }
+        *slot = sampling;
         components.push(Component {
             id,
             huffman_table: 0,
         });
     }
 
-    Ok(Frame {
-        width,
-        height,
-        precision,
-        components,
-    })
+    Ok((
+        Frame {
+            width,
+            height,
+            precision,
+            components,
+        },
+        sampling_factors,
+    ))
 }
 
 fn parse_huffman_tables(
@@ -1737,7 +1845,11 @@ fn decode_scan_into(
             output.len()
         ));
     }
-    if fast && predictor == 1 && frame.components.len() <= 2 {
+    if fast
+        && predictor == 1
+        && (matches!(frame.components.len(), 1 | 2)
+            || (frame.components.len() == 4 && point_transform == 0))
+    {
         decode_scan_prediction_one(
             entropy,
             frame,
@@ -1795,7 +1907,7 @@ fn decode_scan_prediction_one(
     output_width: usize,
     output: &mut [u16],
 ) -> Result<(), String> {
-    if point_transform == 0 && matches!(frame.components.len(), 1 | 2) {
+    if point_transform == 0 && matches!(frame.components.len(), 1 | 2 | 4) {
         if entropy.len() >= UNSTUFF_THRESHOLD_BYTES {
             let unstuffed = unstuff_entropy_parallel(entropy)?;
             return decode_scan_direct_inner(
@@ -1878,6 +1990,43 @@ fn decode_two_comp_row<B>(
     }
 }
 
+#[inline(always)]
+fn decode_four_comp_row<B>(
+    bits: &mut B,
+    t0: &HuffmanTable,
+    t1: &HuffmanTable,
+    t2: &HuffmanTable,
+    t3: &HuffmanTable,
+    mask: u32,
+    col0: &mut [i32; 4],
+    row: &mut [u16],
+) where
+    B: FastBits,
+{
+    let [mut p0, mut p1, mut p2, mut p3] = *col0;
+    for quad in row.as_chunks_mut::<4>().0 {
+        bits.refill();
+        let v0 = apply_difference(p0, t0.decode_difference_fast(bits), mask);
+        p0 = i32::from(v0);
+        bits.refill();
+        let v1 = apply_difference(p1, t1.decode_difference_fast(bits), mask);
+        p1 = i32::from(v1);
+        bits.refill();
+        let v2 = apply_difference(p2, t2.decode_difference_fast(bits), mask);
+        p2 = i32::from(v2);
+        bits.refill();
+        let v3 = apply_difference(p3, t3.decode_difference_fast(bits), mask);
+        p3 = i32::from(v3);
+        quad[0] = v0;
+        quad[1] = v1;
+        quad[2] = v2;
+        quad[3] = v3;
+    }
+    if let [c0, c1, c2, c3, ..] = *row {
+        *col0 = [i32::from(c0), i32::from(c1), i32::from(c2), i32::from(c3)];
+    }
+}
+
 fn decode_scan_direct_inner<B>(
     mut bits: B,
     frame: &Frame,
@@ -1911,6 +2060,13 @@ where
             let mut col0 = [initial; 2];
             for row in output.chunks_exact_mut(output_width).take(frame.height) {
                 decode_two_comp_row(&mut bits, t0, t1, mask, &mut col0, row);
+            }
+        }
+        4 => {
+            let (t0, t1, t2, t3) = (tables[0], tables[1], tables[2], tables[3]);
+            let mut col0 = [initial; 4];
+            for row in output.chunks_exact_mut(output_width).take(frame.height) {
+                decode_four_comp_row(&mut bits, t0, t1, t2, t3, mask, &mut col0, row);
             }
         }
         _ => return Err("fast lossless JPEG row decode does not support this scan".to_owned()),
@@ -3281,5 +3437,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn inspect_header_reads_component_counts_and_rejects_dri_dqt_and_truncation() {
+        for components in [1_usize, 2, 4] {
+            let width = 6_u16;
+            let height = 4_u16;
+            let samples: Vec<u16> = (0..usize::from(width) * usize::from(height) * components)
+                .map(|i| ((i * 313) & 0x3fff) as u16)
+                .collect();
+            let encoded = super::encode_interleaved_for_test(
+                &samples,
+                width,
+                height,
+                u8::try_from(components).unwrap(),
+                14,
+            );
+            let header = super::inspect_header(&encoded).unwrap();
+            assert_eq!(header.frame_width, usize::from(width));
+            assert_eq!(header.frame_height, usize::from(height));
+            assert_eq!(header.precision, 14);
+            assert_eq!(header.components, components);
+            assert_eq!(header.predictor, 1);
+            assert_eq!(header.point_transform, 0);
+            assert_eq!(
+                &header.sampling_factors[..components],
+                &vec![0x11; components][..]
+            );
+        }
+
+        // Subsampled 3-component stream (0x21, 0x11, 0x11)
+        let subsampled = [
+            0xff, 0xd8, // SOI
+            0xff, 0xc3, 0x00, 17, 14, 0x00, 0x04, 0x00, 0x08, 3, // SOF3: 8x4, 3 comp
+            1, 0x21, 0, 2, 0x11, 0, 3, 0x11, 0, // components
+            0xff, 0xda, 0x00, 12, 3, 1, 0, 2, 0, 3, 0, 1, 0, 0, // SOS
+        ];
+        let hdr = super::inspect_header(&subsampled).unwrap();
+        assert_eq!(hdr.components, 3);
+        assert_eq!(hdr.sampling_factors[..3], [0x21, 0x11, 0x11]);
+
+        // DRI rejected
+        let dri = [0xff, 0xd8, 0xff, 0xdd, 0x00, 0x04, 0x00, 0x10];
+        assert!(super::inspect_header(&dri).is_err());
+
+        // DQT rejected
+        let dqt = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x04, 0x00, 0x00];
+        assert!(super::inspect_header(&dqt).is_err());
+
+        // Truncated
+        assert!(super::inspect_header(&[0xff, 0xd8, 0xff, 0xc3]).is_err());
+    }
+
+    #[test]
+    fn fast_four_component_decode_interleaved_matches_generic_path() {
+        let samples: Vec<u16> = (0..12 * 8 * 4)
+            .map(|i| ((i * 977 + 13) & 0x3fff) as u16)
+            .collect();
+        let encoded = super::encode_interleaved_for_test(&samples, 12, 8, 4, 14);
+        let fast = super::decode_interleaved_impl(&encoded, 14, true).unwrap();
+        let slow = super::decode_interleaved_impl(&encoded, 14, false).unwrap();
+        assert_eq!(fast.width, slow.width);
+        assert_eq!(fast.height, slow.height);
+        assert_eq!(fast.components, 4);
+        assert_eq!(fast.samples, slow.samples);
+        assert_eq!(fast.samples, samples);
     }
 }

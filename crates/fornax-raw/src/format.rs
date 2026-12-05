@@ -8,6 +8,7 @@ use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 /// use fornax_raw::RawFormat;
 ///
 /// assert_eq!(RawFormat::Dng.to_string(), "DNG");
+/// assert_eq!("CR2".parse(), Ok(RawFormat::Cr2));
 /// assert_eq!("CR3".parse(), Ok(RawFormat::Cr3));
 /// assert_eq!("crm".parse(), Ok(RawFormat::Crm));
 /// assert_eq!("nrw".parse(), Ok(RawFormat::Nrw));
@@ -17,6 +18,8 @@ use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 pub enum RawFormat {
     /// Adobe Digital Negative.
     Dng,
+    /// Canon CR2.
+    Cr2,
     /// Canon CR3 or CRM.
     Cr3,
     /// Canon CRM movie raw.

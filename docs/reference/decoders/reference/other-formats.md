@@ -4,7 +4,7 @@ This policy defines the unsupported RAW boundary and requirements for adding a
 new format.
 
 Everything outside tiers 0-2 is outside the current product scope, including
-CR2, CRW, ORF, PEF, DCR, KDC, MRW, X3F, and other RAW containers even when a
+CRW, ORF, PEF, DCR, KDC, MRW, X3F, and other RAW containers even when a
 reference decoder can read them.
 
 The decoder may recognize a container signature and return

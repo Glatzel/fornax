@@ -19,6 +19,7 @@ are no per-format Cargo features.
 | Tier | Format | Reference | Current state |
 | --- | --- | --- | --- |
 | 0 | DNG | [dng-decoder.md](../reference/decoders/reference/dng-decoder.md) | Default decoder implemented |
+| 1 | Canon CR2 | [canon-cr2.md](../reference/decoders/reference/canon-cr2.md) | Lossless JPEG + `0xc640` unslicing; `sRAW`/`mRAW` rejected |
 | 1 | Canon CR3/CRM | [canon-crx.md](../reference/decoders/reference/canon-crx.md) | Audited lossless CRX; C-RAW rejected |
 | 1 | Sony ARW/NRW | [sony-arw.md](../reference/decoders/reference/sony-arw.md) | Uncompressed, ARW1, ARW2, ARW6, tiled LJPEG |
 | 1 | Nikon NEF | [nikon-nef.md](../reference/decoders/reference/nikon-nef.md) | Uncompressed/packed/striped and mode-3 Huffman |
@@ -66,6 +67,11 @@ are no per-format Cargo features.
   byte counts are unreliable and do not bound payloads; checked strip offsets do.
   Explicit RGGB profiles (X1D/X1D II border removal); FFF, multi-shot, and tiled
   inputs are rejected.
+- **Canon CR2:** Classic TIFF (`CR\x02\x00`) -> IFD3 (or `0xc5d8`) + Exif/MakerNote
+  (`0x00e0` `SensorInfo`, `0x4001` `ColorData` / `0x0029` / `0x00a4`) -> 1/2/4-comp
+  lossless JPEG (`SOF3`, `0x11` sampling) + `0xc640` vertical unslicing (including
+  `double_line` height doubling) -> `RawMosaic::U16`. `sRAW`/`mRAW`, CRW/CIFF,
+  restart intervals, and lossy `DQT` streams are rejected.
 - **Canon CR3/CRM:** ISO-BMFF (`crx` brand; extension picks `Cr3`/`Crm`) -> CCTP
   first CRAW track -> CMT1-4 TIFF metadata + CMP1/IAD1 + CTMD ColorData ->
   lossless CRX (`RawMosaic::U16`). Pinned scope: CMP1 `0x0100`, 4 planes, encoding

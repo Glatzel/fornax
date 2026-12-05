@@ -26,4 +26,5 @@ Fujifilm/GFX 50S/20170525_0037TEST.RAF,50106976,a7124d13910e0241a6b035154bc1fcdb
 Hasselblad/CFV/RAW_HASSELBLAD_CFV.3FR,22810624,f7c0f941bd542ec638073bfa9febdc4efa01f4a4855d73c5d9218b975d1de91a,3FR.hasselblad-lossless-jpeg.16.integer.strips.unknown-predictor,smallest lossless 3FR payload for format coverage,0
 Panasonic/DMC-LX7/P1020372.RW2,3249664,d142a23aca836053ed53e9ce3cb3ed2d434541d734d71a94a6eefadcd08bd31b,RW2.panasonic-v4.12.integer.single-chunk.unknown-predictor,smallest lossless RW2 payload for format coverage,0
 Phase One/P20+/CF051544.IIQ,21495886,f53ce48536813b96d39cc1dbdf0f9ed9f8f4cf80bc1e5c667c3527057147e090,IIQ.iiq-lossless14.14.integer.iiq-rows.unknown-predictor,smallest lossless IIQ payload for format coverage,0
+Canon/EOS Digital Rebel XT/IMG_8728.CR2,7456886,4b47ba27c0090efa091aaf99babc76d9a3e6f6f121b443d6c58c3ce7275cd770,CR2.canon-cr2-sliced-ljpeg.12.integer.strips.1,smallest lossless CR2 payload for format coverage,0
 SONY/ILCE-7M5/apcs_compressed_hq.ARW,11481088,c16cae99d26a2f8ad183d31a23823310a994aa058d55cfe56e4f82ba56865f57,ARW.sony-arw6.any-bits.integer.strips.unknown-predictor,smallest ARW6 lossy regression payload,0

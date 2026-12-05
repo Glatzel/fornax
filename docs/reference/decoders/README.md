@@ -33,6 +33,7 @@ Current decoder documentation is grouped by primary purpose:
 
 ## Reference
 
+- [Canon CR2](reference/canon-cr2.md)
 - [Canon CRX and CR3](reference/canon-crx.md)
 - [DNG decoder](reference/dng-decoder.md)
 - [DNG compression](reference/dng-compression.md)

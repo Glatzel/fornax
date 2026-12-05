@@ -130,7 +130,7 @@ fn light_raw_mode_uses_unit_as_shot_neutral() {
     let status = ColorDataStatus::Parsed(ColorData {
         version: 48,
         white_balance: [1000, 1024, 1024, 900],
-        black_level: [512; 4],
+        black_level: Some([512; 4]),
         specular_white_level: 16_383,
     });
     let directory = metadata::map(
