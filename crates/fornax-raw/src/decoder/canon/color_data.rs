@@ -10,7 +10,7 @@ const MAKERNOTE_BLOCK_TAG: u16 = 0x927c;
 pub struct ColorData {
     pub version: i16,
     pub white_balance: [u16; 4],
-    pub black_level: [u16; 4],
+    pub black_level: Option<[u16; 4]>,
     pub specular_white_level: u16,
 }
 
@@ -86,14 +86,35 @@ fn parse_single_tiff_ifd(block: &[u8]) -> Result<fornax_tiff::Directory, DecodeE
         .map_err(|error| invalid(format!("parsing CTMD maker note failed: {error}")))
 }
 
-fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
-    let data: Vec<u16> = value
-        .clone()
-        .into_u64_vec()
-        .map_err(|_| invalid("Canon ColorData is not an integer array"))?
-        .into_iter()
-        .map(|value| u16::try_from(value).map_err(|_| invalid("Canon ColorData exceeds u16")))
-        .collect::<Result<_, _>>()?;
+pub(crate) fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
+    let data = color_data_words(value)?;
+    match data.len() {
+        582 => {
+            return Ok(ColorDataStatus::Parsed(ColorData {
+                version: 0,
+                white_balance: four(&data, 0x19)?,
+                black_level: None,
+                specular_white_level: 0,
+            }));
+        }
+        653 => {
+            return Ok(ColorDataStatus::Parsed(ColorData {
+                version: 0,
+                white_balance: four(&data, 0x22)?,
+                black_level: None,
+                specular_white_level: 0,
+            }));
+        }
+        796 => {
+            return Ok(ColorDataStatus::Parsed(ColorData {
+                version: 0,
+                white_balance: four(&data, 0x3f)?,
+                black_level: Some(four(&data, 0xc4)?),
+                specular_white_level: 0,
+            }));
+        }
+        _ => {}
+    }
     let raw_version = *data
         .first()
         .ok_or_else(|| invalid("Canon ColorData is empty"))?;
@@ -118,7 +139,7 @@ fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
         _ => return Ok(ColorDataStatus::Unknown(version)),
     };
     let white_balance = four(&data, offsets.0)?;
-    let black_level = four(&data, offsets.1)?;
+    let black_level = Some(four(&data, offsets.1)?);
     let normal_white_level = optional_scalar(&data, offsets.2)?;
     let specular_white_level = optional_scalar(&data, offsets.3)?;
     let white_level = if specular_white_level != 0 {
@@ -132,6 +153,27 @@ fn parse_color_data(value: &Value) -> Result<ColorDataStatus, DecodeError> {
         black_level,
         specular_white_level: white_level,
     }))
+}
+
+fn color_data_words(value: &Value) -> Result<Vec<u16>, DecodeError> {
+    if let Some(bytes) = value.clone().into_byte_vec() {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(invalid("Canon ColorData byte length is odd"));
+        }
+        return Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect());
+    }
+    value
+        .clone()
+        .into_u64_vec()
+        .map_err(|_| invalid("Canon ColorData is not an integer array"))?
+        .into_iter()
+        .map(|value| u16::try_from(value).map_err(|_| invalid("Canon ColorData exceeds u16")))
+        .collect()
 }
 
 fn four(data: &[u16], offset: usize) -> Result<[u16; 4], DecodeError> {
@@ -232,7 +274,68 @@ mod tests {
                 panic!("ColorData version {version} parsed as unknown");
             };
             assert_eq!(parsed.version, version);
-            assert_eq!(parsed.black_level, [512; 4]);
+            assert_eq!(parsed.black_level, Some([512; 4]));
         }
+    }
+
+    #[test]
+    fn parses_legacy_cr2_color_data_lengths() {
+        for (len, wb_off, black_off) in [
+            (582, 0x19, None),
+            (653, 0x22, None),
+            (796, 0x3f, Some(0xc4)),
+        ] {
+            let mut data = vec![Value::Short(0); len];
+            data[wb_off..wb_off + 4].clone_from_slice(&[
+                Value::Short(2000),
+                Value::Short(1024),
+                Value::Short(1024),
+                Value::Short(1500),
+            ]);
+            if let Some(off) = black_off {
+                data[off..off + 4].fill(Value::Short(128));
+            }
+            let ColorDataStatus::Parsed(parsed) = parse_color_data(&Value::List(data)).unwrap()
+            else {
+                panic!("legacy ColorData length {len} failed to parse");
+            };
+            assert_eq!(parsed.version, 0);
+            assert_eq!(parsed.white_balance, [2000, 1024, 1024, 1500]);
+            assert_eq!(parsed.black_level, black_off.map(|_| [128; 4]));
+            assert_eq!(parsed.specular_white_level, 0);
+        }
+    }
+
+    #[test]
+    fn parses_undefined_byte_color_data_for_negative_versions() {
+        for (version, wb_off, black_off, specular_off) in [
+            (-3_i16, 0x47_usize, 0x108_usize, 0_usize),
+            (-4_i16, 0x47_usize, 0x14d_usize, 0x056a_usize),
+        ] {
+            let word_len = [wb_off + 4, black_off + 4, specular_off + 1]
+                .into_iter()
+                .max()
+                .unwrap();
+            let mut words = vec![0_u16; word_len];
+            words[0] = version as u16;
+            words[wb_off..wb_off + 4].copy_from_slice(&[1900, 1024, 1024, 1600]);
+            words[black_off..black_off + 4].fill(512);
+            if specular_off != 0 {
+                words[specular_off] = 16_000;
+            }
+            let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+            let ColorDataStatus::Parsed(parsed) = parse_color_data(&Value::Bytes(bytes)).unwrap()
+            else {
+                panic!("UNDEFINED ColorData version {version} failed");
+            };
+            assert_eq!(parsed.version, version);
+            assert_eq!(parsed.white_balance, [1900, 1024, 1024, 1600]);
+            assert_eq!(parsed.black_level, Some([512; 4]));
+            if specular_off != 0 {
+                assert_eq!(parsed.specular_white_level, 16_000);
+            }
+        }
+
+        assert!(parse_color_data(&Value::Bytes(vec![0, 1, 2])).is_err());
     }
 }

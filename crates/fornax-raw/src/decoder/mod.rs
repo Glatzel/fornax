@@ -11,7 +11,7 @@ pub mod sony;
 use std::fs;
 use std::path::Path;
 
-use canon::Cr3Image;
+use canon::{Cr2Image, Cr3Image};
 use fornax_tiff::TiffSource;
 use fujifilm::RafImage;
 use hasselblad::HasselbladImage;
@@ -31,6 +31,7 @@ use crate::{CroppedMosaic, RawFloat, RawFormat, RawMosaic};
 #[derive(Debug)]
 pub enum Decoder {
     Dng(DngImage),
+    Cr2(Cr2Image),
     Cr3(Cr3Image),
     Arw(ArwImage),
     Hasselblad(HasselbladImage),
@@ -45,6 +46,7 @@ impl Decoder {
     pub fn encoding_metadata(&self) -> EncodingMetadata {
         match self {
             Self::Dng(parsed) => parsed.encoding_metadata(),
+            Self::Cr2(parsed) => parsed.encoding_metadata(),
             Self::Cr3(parsed) => parsed.encoding_metadata(),
             Self::Arw(parsed) => parsed.encoding_metadata(),
             Self::Hasselblad(parsed) => parsed.encoding_metadata(),
@@ -72,6 +74,10 @@ impl IDecoder for Decoder {
             Ok(RawFormat::Dng) => {
                 clerk::debug!("Reading DNG: {}", input.display());
                 Ok(Self::Dng(DngImage::parse_source(open_dng_source(input)?)?))
+            }
+            Ok(RawFormat::Cr2) => {
+                clerk::debug!("Reading Canon CR2: {}", input.display());
+                Ok(Self::Cr2(Cr2Image::decode(input)?))
             }
             Ok(RawFormat::Cr3 | RawFormat::Crm) => {
                 clerk::debug!("Reading Canon CR3/CRM: {}", input.display());
@@ -130,6 +136,7 @@ impl IDecoder for Decoder {
     fn raw_mosaic(&self) -> Result<RawMosaic, DecodeError> {
         match self {
             Self::Dng(parsed) => parsed.raw_mosaic(),
+            Self::Cr2(parsed) => parsed.raw_mosaic(),
             Self::Cr3(parsed) => parsed.raw_mosaic(),
             Self::Arw(parsed) => parsed.raw_mosaic(),
             Self::Hasselblad(parsed) => parsed.raw_mosaic(),
@@ -146,6 +153,7 @@ impl IDecoder for Decoder {
     {
         match self {
             Self::Dng(parsed) => parsed.cropped_mosaic(),
+            Self::Cr2(parsed) => parsed.cropped_mosaic(),
             Self::Cr3(parsed) => parsed.cropped_mosaic(),
             Self::Arw(parsed) => parsed.cropped_mosaic(),
             Self::Hasselblad(parsed) => parsed.cropped_mosaic(),
@@ -159,6 +167,7 @@ impl IDecoder for Decoder {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         match self {
             Self::Dng(parsed) => parsed.process_metadata(),
+            Self::Cr2(parsed) => parsed.process_metadata(),
             Self::Cr3(parsed) => parsed.process_metadata(),
             Self::Arw(parsed) => parsed.process_metadata(),
             Self::Hasselblad(parsed) => parsed.process_metadata(),
@@ -178,6 +187,7 @@ impl IDecoderDng for Decoder {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> {
         match self {
             Self::Dng(parsed) => parsed.dng_metadata(),
+            Self::Cr2(parsed) => parsed.dng_metadata(),
             Self::Cr3(parsed) => parsed.dng_metadata(),
             Self::Arw(parsed) => parsed.dng_metadata(),
             Self::Hasselblad(parsed) => parsed.dng_metadata(),

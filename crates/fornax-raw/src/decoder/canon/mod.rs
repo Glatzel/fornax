@@ -1,4 +1,4 @@
-//! Canon CR3/CRM container parsing and lossless CRX decoding.
+//! Canon CR2 and CR3/CRM container parsing and lossless raw decoding.
 
 use std::fs;
 use std::path::Path;
@@ -13,6 +13,7 @@ use crate::{CroppedMosaic, MonoImage, RawFloat, RawMosaic, crop_and_cast};
 mod codec;
 mod color_data;
 mod container;
+mod cr2;
 mod error;
 mod metadata;
 mod request;
@@ -20,6 +21,7 @@ mod request;
 use codec::CanonCodec;
 pub use codec::CanonCrxCfa;
 use color_data::ColorDataStatus;
+pub use cr2::Cr2Image;
 use fornax_codec::{DecodeRequest, ICodecDecode, SampleBuffer};
 pub use request::CanonCrxHeader;
 

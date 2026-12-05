@@ -79,7 +79,7 @@ RAW file -> IDecoder::decode -> raw_mosaic / process_metadata / cropped_mosaic<T
 | Format | Module | Summary | Reference |
 | --- | --- | --- | --- |
 | DNG | `dng` | Classic/BigTIFF, Uncompressed/LJPEG-92/Deflate/Lossy JPEG/JXL, `OpcodeList1`, `DngWriter`. | [dng-decoder.md](../reference/decoders/reference/dng-decoder.md) |
-| Canon CR3/CRM | `decoder::canon` | ISO-BMFF `crx` brand, CCTP CRAW track, CMT1-4, CTMD, lossless CRX only (C-RAW rejected). | [canon-crx.md](../reference/decoders/reference/canon-crx.md) |
+| Canon CR2/CR3/CRM | `decoder::canon` | CR2 classic TIFF + sliced LJPEG (`0xc640`); CR3/CRM ISO-BMFF lossless CRX (`sRAW`/`mRAW`/C-RAW rejected). | [canon-cr2.md](../reference/decoders/reference/canon-cr2.md), [canon-crx.md](../reference/decoders/reference/canon-crx.md) |
 | Sony ARW/NRW | `decoder::sony` | Classic/BigTIFF, encrypted `DNGPrivateData`, 12p/14w/16w, ARW1/2/6, tiled/4-comp LJPEG. | [sony-arw.md](../reference/decoders/reference/sony-arw.md) |
 | Nikon NEF | `decoder::nikon` | Uncompressed, packed, striped, and mode-3 Huffman with type-2 maker notes. | [nikon-nef.md](../reference/decoders/reference/nikon-nef.md) |
 | Fujifilm RAF | `decoder::fujifilm` | Packed/word and block-lossless; GFX Bayer to pipeline, X-Trans to `raw_mosaic`/DNG only. | [fuji-raf.md](../reference/decoders/reference/fuji-raf.md) |

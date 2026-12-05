@@ -86,20 +86,16 @@ fn add_color_data(
     color_data: &ColorData,
     quality_mode: Option<u16>,
 ) -> Result<(), DecodeError> {
-    directory.insert(
-        DngTag::BlackLevelRepeatDim.into(),
-        Value::List(vec![Value::Short(2), Value::Short(2)]),
-    );
-    directory.insert(
-        DngTag::BlackLevel.into(),
-        Value::List(
-            color_data
-                .black_level
-                .into_iter()
-                .map(Value::Short)
-                .collect(),
-        ),
-    );
+    if let Some(black_level) = color_data.black_level {
+        directory.insert(
+            DngTag::BlackLevelRepeatDim.into(),
+            Value::List(vec![Value::Short(2), Value::Short(2)]),
+        );
+        directory.insert(
+            DngTag::BlackLevel.into(),
+            Value::List(black_level.into_iter().map(Value::Short).collect()),
+        );
+    }
     if color_data.specular_white_level != 0 {
         directory.insert(
             DngTag::WhiteLevel.into(),
