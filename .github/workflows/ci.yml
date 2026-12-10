@@ -51,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: changed-files
-        uses: step-security/changed-files@2e07db73e5ccdb319b9a6c7766bd46d39d304bad # v47.0.5
+        uses: step-security/changed-files@4f22382816c0c1e409ad3ef837abbb6e44e4da99 # v47.0.6
         with:
           files_yaml: |
             main:
@@ -321,20 +321,20 @@ jobs:
         run: |
           include="$(python3 crates/decoder-tracker/scripts/golden_cache_include.py)"
           git -C external/raw.pixls.us lfs fetch origin --include="$include"
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         with:
           toolchain: nightly
       - name: Verify golden-set coverage
         shell: bash
         run: cargo run --release -p decoder-tracker -- golden-check
-      - uses: Glatzel/template/.github/actions/rust/cargo-test@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-test@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         env:
           FORNAX_GOLDEN_CORPUS_REQUIRED: "1"
         with:
           global-options: --config 'profile.test.opt-level=3' -p decoder-tracker
           examples: false
           doc: false
-      - uses: Glatzel/template/.github/actions/common/codecov@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/common/codecov@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{ !cancelled() }}
 
   main:
@@ -364,30 +364,30 @@ jobs:
           run-install: false
       - name: Install tracker test tools
         run: pixi install -e tracker
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         with:
           toolchain: nightly
-      - uses: Glatzel/template/.github/actions/rust/cargo-doc@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-doc@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         env:
           GH_TOKEN: ${{ github.token }}
         with:
           options: ${{ matrix.test-options }}
           working-directory: ${{matrix.pwd}}
-      - uses: Glatzel/template/.github/actions/rust/cargo-clippy@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-clippy@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{!cancelled()}}
         with:
           options: ${{ matrix.test-options }}
           working-directory: ${{matrix.pwd}}
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: Glatzel/template/.github/actions/rust/cargo-test@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-test@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{!cancelled()}}
         with:
           global-options: ${{ matrix.test-options }}
           working-directory: ${{matrix.pwd}}
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: Glatzel/template/.github/actions/common/codecov@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/common/codecov@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{ !cancelled() }}
 
   benchmark:
@@ -462,12 +462,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ github.event_name == 'workflow_dispatch' || matrix.changed == 'true' }}
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{ github.event_name == 'workflow_dispatch' || matrix.changed == 'true' }}
       - name: Initialize RAW fixtures
         if: ${{ matrix['raw-fixtures'] && (github.event_name == 'workflow_dispatch' || matrix.changed == 'true') }}
         run: bash scripts/setup.sh
-      - uses: Glatzel/template/.github/actions/rust/cargo-bench@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-bench@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         if: ${{ github.event_name == 'workflow_dispatch' || matrix.changed == 'true' }}
         with:
           options: -p fornax-raw ${{ matrix['extra-options'] }} --all-features
@@ -497,7 +497,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
       - name: Initialize pointer-only corpus
         shell: bash
         env:
@@ -529,7 +529,7 @@ jobs:
           test -f "$FORNAX_BENCH_RAW"
           test "$(stat -c '%s' "$FORNAX_BENCH_RAW")" = "$FORNAX_BENCH_SIZE"
           test "$(sha256sum "$FORNAX_BENCH_RAW" | cut -d' ' -f1)" = "$FORNAX_BENCH_SHA256"
-      - uses: Glatzel/template/.github/actions/rust/cargo-bench@6851c894419045fb3731d2643deba6b8faef3e82 # v2026.11.6
+      - uses: Glatzel/template/.github/actions/rust/cargo-bench@4df70fbfbb3722e4fa100df5e2d9cb1271f4f14c # v2026.12.2
         with:
           options: -p fornax-raw --bench decoder ${{ matrix['cargo-options'] }}
         env:
