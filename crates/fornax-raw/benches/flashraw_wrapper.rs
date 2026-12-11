@@ -96,7 +96,7 @@ impl IDecoder for FlashRawDecoder {
                 crop: false,
                 apply_opcodes: false,
                 corruption_policy: CorruptionPolicy::Strict,
-                ..DecodeOptions::default()
+                ..DecodeOptions::new(output)
             })
             .map_err(|error| DecodeError::Backend(format!("FlashRaw: {error}").into()))?;
         Self::from_parts(
