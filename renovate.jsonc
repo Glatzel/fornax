@@ -4,7 +4,6 @@
     "github>Glatzel/template:renovate.jsonc"
   ],
   "ignorePaths": [
-    ".github/workflows/ci-lefthook.yml",
     ".github/workflows/release.yml",
     ".github/workflows/changelog.yml"
   ]
