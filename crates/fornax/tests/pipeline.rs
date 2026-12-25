@@ -97,6 +97,69 @@ fn develop_builder_and_save_tiff_roundtrip() {
     assert_eq!(rgb16.dimensions(), (48, 48));
 }
 
+#[cfg(feature = "colour")]
+#[test]
+fn convert_colour_operator_transforms_rgb_frame() {
+    let op32 =
+        ops::ConvertColour::<f32>::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
+    let img32 = RgbImage::<f32>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+    let out32 = op32.apply(Frame::new(img32, ())).unwrap().into_data();
+    let px32 = out32.as_raw();
+    assert!((px32[0] - 1.0).abs() < 2e-4);
+    assert!(px32[1].abs() < 2e-4);
+    assert!(px32[2].abs() < 2e-4);
+
+    let op64 =
+        ops::ConvertColour::<f64>::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
+    let img64 = RgbImage::<f64>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+    let out64 = op64.apply(Frame::new(img64, ())).unwrap().into_data();
+    let px64 = out64.as_raw();
+    assert!((px64[0] - 1.0).abs() < 2e-4);
+    assert!(px64[1].abs() < 2e-4);
+    assert!(px64[2].abs() < 2e-4);
+}
+
+#[cfg(feature = "colour")]
+#[test]
+fn develop_builder_colour_target_and_route_printing() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let builder = fornax::develop(dng.path())
+        .unwrap()
+        .demosaic(DemosaicAlgorithm::rcd())
+        .colour_target(&ColourNode::display_p3())
+        .unwrap();
+
+    let route = builder.colour_route(RouteFormat::Mermaid).unwrap();
+    assert!(route.starts_with("flowchart LR"));
+    assert!(route.contains("Display P3"));
+
+    let img: RgbImage<f32> = builder.run().unwrap();
+    assert_eq!(img.dimensions(), (48, 48));
+    assert!(img.as_raw().iter().all(|v| v.is_finite()));
+}
+
+#[cfg(feature = "colour")]
+#[test]
+fn fused_pipeline_with_convert_colour_from_xyz_d50() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let pipeline = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .then(ops::Demosaic::rcd())
+        .then(ops::WhiteBalance::as_shot())
+        .then(ops::ColorConvert::to(OutputColorSpace::Xyz))
+        .then(ops::ConvertColour::from_xyz_d50(&ColourNode::oklab()).unwrap())
+        .then(ops::Render);
+
+    let frame = pipeline.apply(dng.path()).unwrap();
+    assert_eq!(frame.data.dimensions(), (48, 48));
+    assert!(frame.data.as_raw().iter().all(|v| v.is_finite()));
+}
+
 #[test]
 fn chained_operator_matches_raw_develop_and_unfused_path() {
     let dng = NamedTempFile::with_suffix(".dng").unwrap();

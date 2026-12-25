@@ -37,6 +37,7 @@ bytemuck.workspace = true
 clerk.workspace = true
 fornax-bmff.workspace = true
 fornax-codec = { workspace = true, features = ["jpegxl", "lossless-jpeg", "lossy-jpeg"] }
+fornax-colour = { workspace = true, default-features = false }
 fornax-core.workspace = true
 fornax-io.workspace = true
 fornax-large-alloc.workspace = true

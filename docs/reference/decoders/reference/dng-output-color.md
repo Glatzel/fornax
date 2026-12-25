@@ -52,6 +52,8 @@ output color is requested.
 - Academy S-2014-004 for ACES2065-1 and ACEScg primaries and white points.
 
 The constants use Bradford chromatic adaptation from D50 XYZ to D65 or D60
-where the target's native white point requires it. Fornax stores values to
-ten decimal places, which keeps the matrices synchronous while preserving
-float32 precision.
+where the target's native white point requires it. `fornax-raw` delegates
+D50 XYZ-to-output transforms in `postprocessor.rs` to `fornax-colour`
+(which derives Normalised Primary Matrices and CAT matrices in `f64` from
+the published primaries and white points), while `metadata.rs` preserves
+the exact DNG specification `ColorCalibration` constants and math.

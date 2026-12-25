@@ -17,6 +17,10 @@ pub enum Error {
     /// Codec decode or encode failure.
     #[diagnosis(transparent)]
     Codec(#[diagnosis(from)] fornax_codec::CodecError),
+    /// Colour-space or conversion-graph failure.
+    #[cfg(feature = "colour")]
+    #[diagnosis(transparent)]
+    Colour(#[diagnosis(from)] fornax_colour::ColourError),
     /// ISO-BMFF container parsing failure.
     #[diagnosis(transparent)]
     Bmff(#[diagnosis(from)] fornax_bmff::BmffError),

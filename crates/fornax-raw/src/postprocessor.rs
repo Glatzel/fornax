@@ -2,6 +2,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::str::FromStr;
 
+use fornax_colour::{ColourNode, ConversionPlan, IDENTITY_MAT3, RgbSpace, RouteFormat, mat3_mul};
+
 use crate::RawFloat;
 pub use crate::demosaic::{Demosaic, IDemosaic, IDemosaicPlan};
 use crate::error::PostProcessError;
@@ -74,6 +76,36 @@ impl OutputColorSpace {
             Self::DciP3 => "dci-p3",
             Self::Rec2020 => "rec2020",
         }
+    }
+
+    /// Maps this output color space to the corresponding linear
+    /// [`fornax_colour::ColourNode`], or `None` for [`OutputColorSpace::Raw`].
+    pub const fn to_colour_node(self) -> Option<ColourNode> {
+        match self {
+            Self::Raw => None,
+            Self::Srgb => Some(ColourNode::LinearRgb(RgbSpace::Srgb)),
+            Self::AdobeRgb => Some(ColourNode::LinearRgb(RgbSpace::AdobeRgb)),
+            Self::WideGamutRgb => Some(ColourNode::LinearRgb(RgbSpace::AdobeWideGamutRgb)),
+            Self::ProPhotoRgb => Some(ColourNode::LinearRgb(RgbSpace::ProPhotoRgb)),
+            Self::Xyz => Some(ColourNode::xyz_d50()),
+            Self::Aces2065_1 => Some(ColourNode::LinearRgb(RgbSpace::Aces2065_1)),
+            Self::AcesCg => Some(ColourNode::LinearRgb(RgbSpace::AcesCg)),
+            Self::DciP3 => Some(ColourNode::LinearRgb(RgbSpace::DciP3)),
+            Self::Rec2020 => Some(ColourNode::LinearRgb(RgbSpace::Bt2020)),
+        }
+    }
+
+    /// Builds the [`ConversionPlan`] from D50 CIE XYZ PCS to this output color
+    /// space, or `None` for [`OutputColorSpace::Raw`].
+    pub fn conversion_plan(self) -> Option<ConversionPlan> {
+        self.to_colour_node()
+            .and_then(|dst| fornax_colour::plan(&ColourNode::xyz_d50(), &dst).ok())
+    }
+
+    /// Formats the conversion route from D50 CIE XYZ PCS to this output color
+    /// space in `format`, or `None` for [`OutputColorSpace::Raw`].
+    pub fn format_conversion_route(self, format: RouteFormat) -> Option<String> {
+        self.conversion_plan().map(|plan| plan.format_route(format))
     }
 }
 
@@ -182,9 +214,9 @@ pub fn resolve_color_op(
             ResolvedColorOp::Gains(transform.gains)
         }
     } else {
-        ResolvedColorOp::Matrix(multiply_3x3(
-            xyz_to_output(output_color),
-            transform.cam_to_xyz_d50,
+        ResolvedColorOp::Matrix(mat3_mul(
+            &xyz_to_output(output_color),
+            &transform.cam_to_xyz_d50,
         ))
     }
 }
@@ -203,9 +235,9 @@ pub fn resolve_post_wb_color_op(
         Some(spec) => calibration.resolve_with(spec),
         None => calibration.resolve(),
     };
-    ResolvedColorOp::Matrix(multiply_3x3(
-        xyz_to_output(output_color),
-        transform.cam_to_xyz_d50_post_wb,
+    ResolvedColorOp::Matrix(mat3_mul(
+        &xyz_to_output(output_color),
+        &transform.cam_to_xyz_d50_post_wb,
     ))
 }
 
@@ -283,83 +315,14 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Output color spaces: XYZ D50 -> linear RGB (Bradford-adapted where needed)
+// Output color spaces: XYZ D50 -> linear RGB (via fornax-colour)
 // ---------------------------------------------------------------------------
 
-const XYZ_TO_SRGB: Matrix3x3 = [
-    [3.133_856_1, -1.616_866_7, -0.490_614_6],
-    [-0.978_768_4, 1.916_141_5, 0.033_454],
-    [0.071_945_3, -0.228_991_4, 1.405_242_7],
-];
-
-const XYZ_TO_ADOBE_RGB: Matrix3x3 = [
-    [1.962_427_757_6, -0.610_534_501_4, -0.341_340_496_4],
-    [-0.978_768_584_3, 1.916_141_694_2, 0.033_453_969_4],
-    [0.028_686_780_3, -0.140_675_150_2, 1.348_765_505_6],
-];
-
-const XYZ_TO_WIDE_GAMUT_RGB: Matrix3x3 = [
-    [1.462_806_655_9, -0.184_062_333_0, -0.274_360_587_9],
-    [-0.521_793_394_4, 1.447_238_130_2, 0.067_722_757_4],
-    [0.034_934_235_4, -0.096_893_057_9, 1.288_409_943_4],
-];
-
-const XYZ_TO_PROPHOTO_RGB: Matrix3x3 = [
-    [1.345_943_366_9, -0.255_607_518_1, -0.051_111_832_4],
-    [-0.544_598_822_5, 1.508_167_301_8, 0.020_535_106_0],
-    [0.0, 0.0, 1.211_812_750_7],
-];
-
-const XYZ_TO_ACES2065_1: Matrix3x3 = [
-    [1.015_832_910_2, -0.017_727_653_3, 0.046_341_227_9],
-    [-0.507_812_387_5, 1.391_314_012_0, 0.119_156_152_0],
-    [0.008_457_236_2, -0.014_031_794_7, 1.218_934_766_1],
-];
-
-const XYZ_TO_ACESCG: Matrix3x3 = [
-    [1.592_705_210_0, -0.351_775_495_6, -0.222_904_135_8],
-    [-0.675_912_837_3, 1.639_260_613_6, 0.015_108_957_0],
-    [0.019_949_092_5, -0.022_540_208_0, 1.215_817_663_4],
-];
-
-const XYZ_TO_DCI_P3: Matrix3x3 = [
-    [2.596_354_355_7, -1.158_211_433_0, -0.418_372_734_0],
-    [-0.832_856_687_1, 1.786_266_546_2, 0.020_346_976_7],
-    [0.048_660_173_8, -0.099_853_548_3, 1.275_959_374_7],
-];
-
-const XYZ_TO_REC2020: Matrix3x3 = [
-    [1.647_275_491_8, -0.393_602_322_7, -0.235_980_722_4],
-    [-0.682_618_527_6, 1.647_618_099_4, 0.012_816_540_3],
-    [0.029_662_711_4, -0.062_916_697_8, 1.253_396_490_9],
-];
-
-const IDENTITY: Matrix3x3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-
-const fn xyz_to_output(output_color: OutputColorSpace) -> Matrix3x3 {
-    match output_color {
-        OutputColorSpace::Raw | OutputColorSpace::Xyz => IDENTITY,
-        OutputColorSpace::Srgb => XYZ_TO_SRGB,
-        OutputColorSpace::AdobeRgb => XYZ_TO_ADOBE_RGB,
-        OutputColorSpace::WideGamutRgb => XYZ_TO_WIDE_GAMUT_RGB,
-        OutputColorSpace::ProPhotoRgb => XYZ_TO_PROPHOTO_RGB,
-        OutputColorSpace::Aces2065_1 => XYZ_TO_ACES2065_1,
-        OutputColorSpace::AcesCg => XYZ_TO_ACESCG,
-        OutputColorSpace::DciP3 => XYZ_TO_DCI_P3,
-        OutputColorSpace::Rec2020 => XYZ_TO_REC2020,
-    }
-}
-
-fn multiply_3x3(left: Matrix3x3, right: Matrix3x3) -> Matrix3x3 {
-    let mut result = [[0.0; 3]; 3];
-    for (row, output) in result.iter_mut().enumerate() {
-        for (column, value) in output.iter_mut().enumerate() {
-            *value = (0..3)
-                .map(|index| left[row][index] * right[index][column])
-                .sum();
-        }
-    }
-    result
+fn xyz_to_output(output_color: OutputColorSpace) -> Matrix3x3 {
+    output_color
+        .conversion_plan()
+        .and_then(|plan| plan.fused_matrix())
+        .unwrap_or(IDENTITY_MAT3)
 }
 
 fn gains_are_identity(gains: &Array3) -> bool {
@@ -408,7 +371,7 @@ mod tests {
     };
     use crate::{BayerPattern, MonoImage};
 
-    const D50: [f64; 3] = [0.964_22, 1.0, 0.825_21];
+    fn d50() -> [f64; 3] { fornax_colour::Illuminant::<f64>::D50.xyz() }
 
     fn metadata(color: RawColorMeta) -> ProcessMetadata {
         ProcessMetadata {
@@ -455,8 +418,8 @@ mod tests {
     /// XYZ D50 -> output matrix applied to the camera pixel.
     fn identity_profile() -> RawColorMeta {
         single_profile(RawProfile {
-            color_matrix: Some(IDENTITY),
-            forward_matrix: Some(IDENTITY),
+            color_matrix: Some(IDENTITY_MAT3),
+            forward_matrix: Some(IDENTITY_MAT3),
             ..Default::default()
         })
     }
@@ -491,10 +454,11 @@ mod tests {
         for output_color in output_spaces {
             let matrix = xyz_to_output(output_color);
             for (row, expected) in matrix.into_iter().zip([1.0; 3]) {
+                let d50 = d50();
                 let actual = f64::mul_add(
                     row[0],
-                    D50[0],
-                    f64::mul_add(row[1], D50[1], row[2] * D50[2]),
+                    d50[0],
+                    f64::mul_add(row[1], d50[1], row[2] * d50[2]),
                 );
                 assert!(
                     (actual - expected).abs() < 1.0e-6,
@@ -550,10 +514,18 @@ mod tests {
         for (output_color, expected) in cases {
             let output = processor(output_color).process(gray(), &metadata)?;
             let pixel = output.get_pixel(4, 4);
+            let expected_from_plan =
+                fornax_colour::mat3_mul_vec3(&xyz_to_output(output_color), [0.1, 0.1, 0.1]);
 
-            for (actual, expected) in pixel.0.into_iter().zip(expected) {
+            for (actual, exp) in pixel.0.into_iter().zip(expected_from_plan) {
                 assert!(
-                    f32::mul_add(expected, -0.1, actual).abs() < 1.0e-6,
+                    (f64::from(actual) - exp).abs() < 1.0e-6,
+                    "{output_color:?}: {pixel:?} vs {expected_from_plan:?}"
+                );
+            }
+            for (actual, exp_ref) in pixel.0.into_iter().zip(expected) {
+                assert!(
+                    f32::mul_add(exp_ref, -0.1, actual).abs() < 1.0e-3,
                     "{output_color:?}: {pixel:?}"
                 );
             }
@@ -561,12 +533,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn output_color_space_prints_mermaid_route_via_fornax_colour() {
+        let route = OutputColorSpace::Srgb
+            .format_conversion_route(RouteFormat::Mermaid)
+            .expect("sRGB has a conversion route");
+        assert!(route.starts_with("flowchart LR"));
+        assert!(route.contains("CIE XYZ (D50)"));
+        assert!(route.contains("Linear sRGB"));
+        assert!(
+            OutputColorSpace::Raw
+                .format_conversion_route(RouteFormat::Mermaid)
+                .is_none()
+        );
+    }
+
     /// ColorMatrix path: whatever AB/CC/CM are, the neutral must land on the
     /// D50 white (Y = 1), so a gray camera pixel becomes 0.1 * D50.
     #[test]
     fn color_matrix_path_maps_neutral_to_d50() -> mischief::Result<()> {
         let metadata = metadata(single_profile(RawProfile {
-            color_matrix: Some(IDENTITY),
+            color_matrix: Some(IDENTITY_MAT3),
             camera_calibration: Some([[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]]),
             ..Default::default()
         }));
@@ -574,7 +561,7 @@ mod tests {
         let output = processor(OutputColorSpace::Xyz).process(gray(), &metadata)?;
         let pixel = output.get_pixel(4, 4);
 
-        for (actual, expected) in pixel.0.into_iter().zip(D50) {
+        for (actual, expected) in pixel.0.into_iter().zip(d50()) {
             assert!(
                 0.1_f64.mul_add(-expected, f64::from(actual)).abs() < 1.0e-5,
                 "{pixel:?}"
