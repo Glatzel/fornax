@@ -1,13 +1,17 @@
+use std::fmt;
 use std::marker::PhantomData;
+use std::str::FromStr;
 
 use crate::RawFloat;
-pub use crate::demosaic::{Demosaic, IDemosaic, LazyDemosaic};
+pub use crate::demosaic::{Demosaic, IDemosaic, IDemosaicPlan};
 use crate::error::PostProcessError;
-use crate::metadata::{Array3, Matrix3x3};
+use crate::metadata::{Array3, ColorCalibration, Matrix3x3, WhiteSpec};
 use crate::protocol::{IPostProcessMetadata, IPostProcessor};
 
 /// Color space written by [`PostProcessor`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum OutputColorSpace {
     /// Camera-native RGB; white balance only, no output color-space conversion.
     #[default]
@@ -41,15 +45,209 @@ pub enum OutputColorSpace {
     Rec2020,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl OutputColorSpace {
+    /// All supported output color spaces.
+    pub const ALL: [Self; 10] = [
+        Self::Raw,
+        Self::Srgb,
+        Self::AdobeRgb,
+        Self::WideGamutRgb,
+        Self::ProPhotoRgb,
+        Self::Xyz,
+        Self::Aces2065_1,
+        Self::AcesCg,
+        Self::DciP3,
+        Self::Rec2020,
+    ];
+
+    /// Returns the canonical identifier for this color space.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Srgb => "srgb",
+            Self::AdobeRgb => "adobe-rgb",
+            Self::WideGamutRgb => "wide-gamut-rgb",
+            Self::ProPhotoRgb => "prophoto-rgb",
+            Self::Xyz => "xyz",
+            Self::Aces2065_1 => "aces2065-1",
+            Self::AcesCg => "acescg",
+            Self::DciP3 => "dci-p3",
+            Self::Rec2020 => "rec2020",
+        }
+    }
+}
+
+impl fmt::Display for OutputColorSpace {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OutputColorSpace {
+    type Err = PostProcessError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "raw" => Ok(Self::Raw),
+            "srgb" => Ok(Self::Srgb),
+            "adobe-rgb" | "adobergb" => Ok(Self::AdobeRgb),
+            "wide-gamut-rgb" | "widegamutrgb" => Ok(Self::WideGamutRgb),
+            "prophoto-rgb" | "prophotorgb" => Ok(Self::ProPhotoRgb),
+            "xyz" => Ok(Self::Xyz),
+            "aces2065-1" | "aces" => Ok(Self::Aces2065_1),
+            "acescg" => Ok(Self::AcesCg),
+            "dci-p3" | "dcip3" => Ok(Self::DciP3),
+            "rec2020" | "bt2020" => Ok(Self::Rec2020),
+            _ => Err(PostProcessError::InvalidColorTransform(
+                format!("unknown output color space '{value}'").into(),
+            )),
+        }
+    }
+}
+
+/// Resolved per-pixel linear color operation (white balance + color matrix).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedColorOp {
+    /// Identity (no-op).
+    Identity,
+    /// Per-channel white-balance gains in camera-native space.
+    Gains(Array3),
+    /// Fused 3x3 matrix from camera-native RGB to target color space.
+    Matrix(Matrix3x3),
+}
+
+impl ResolvedColorOp {
+    /// Casts this color operation into target float precision `T`.
+    pub fn cast<T: RawFloat>(&self) -> Result<CastColorOp<T>, PostProcessError> {
+        match *self {
+            Self::Identity => Ok(CastColorOp::Identity),
+            Self::Gains(gains) => Ok(CastColorOp::Gains(cast_vec3(gains)?)),
+            Self::Matrix(matrix) => Ok(CastColorOp::Matrix(cast_matrix(matrix)?)),
+        }
+    }
+}
+
+/// Precision-cast per-pixel color operation ready for hot-loop execution.
+#[derive(Debug, Clone, Copy)]
+pub enum CastColorOp<T: RawFloat> {
+    /// Identity (no-op).
+    Identity,
+    /// Per-channel white-balance gains.
+    Gains([T; 3]),
+    /// Fused 3x3 color matrix.
+    Matrix([[T; 3]; 3]),
+}
+
+impl<T: RawFloat> CastColorOp<T> {
+    /// Applies this color operation in place to an interleaved RGB row slice.
+    #[inline]
+    pub fn apply_row(&self, row: &mut [T]) {
+        match *self {
+            Self::Identity => {}
+            Self::Gains(gains) => {
+                for px in row.as_chunks_mut::<3>().0 {
+                    px[0] = px[0] * gains[0];
+                    px[1] = px[1] * gains[1];
+                    px[2] = px[2] * gains[2];
+                }
+            }
+            Self::Matrix(matrix) => {
+                for px in row.as_chunks_mut::<3>().0 {
+                    let red = matrix[0][0] * px[0] + matrix[0][1] * px[1] + matrix[0][2] * px[2];
+                    let green = matrix[1][0] * px[0] + matrix[1][1] * px[1] + matrix[1][2] * px[2];
+                    let blue = matrix[2][0] * px[0] + matrix[2][1] * px[1] + matrix[2][2] * px[2];
+                    *px = [red, green, blue];
+                }
+            }
+        }
+    }
+}
+
+/// Resolves white balance and output color space conversion into one
+/// [`ResolvedColorOp`].
+pub fn resolve_color_op(
+    calibration: &ColorCalibration,
+    white: Option<WhiteSpec>,
+    output_color: OutputColorSpace,
+) -> ResolvedColorOp {
+    let transform = match white {
+        Some(spec) => calibration.resolve_with(spec),
+        None => calibration.resolve(),
+    };
+
+    if output_color == OutputColorSpace::Raw {
+        if gains_are_identity(&transform.gains) {
+            ResolvedColorOp::Identity
+        } else {
+            ResolvedColorOp::Gains(transform.gains)
+        }
+    } else {
+        ResolvedColorOp::Matrix(multiply_3x3(
+            xyz_to_output(output_color),
+            transform.cam_to_xyz_d50,
+        ))
+    }
+}
+
+/// Resolves output color space conversion for camera RGB samples that have
+/// **already** been white-balanced (using `cam_to_xyz_d50_post_wb`).
+pub fn resolve_post_wb_color_op(
+    calibration: &ColorCalibration,
+    white: Option<WhiteSpec>,
+    output_color: OutputColorSpace,
+) -> ResolvedColorOp {
+    if output_color == OutputColorSpace::Raw {
+        return ResolvedColorOp::Identity;
+    }
+    let transform = match white {
+        Some(spec) => calibration.resolve_with(spec),
+        None => calibration.resolve(),
+    };
+    ResolvedColorOp::Matrix(multiply_3x3(
+        xyz_to_output(output_color),
+        transform.cam_to_xyz_d50_post_wb,
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PostProcessor<T, D>
 where
     T: RawFloat,
     D: IDemosaic<T>,
 {
     pub demosaic: D,
+    pub white_balance: Option<WhiteSpec>,
     pub output_color: OutputColorSpace,
-    pub _mark: PhantomData<T>,
+    _mark: PhantomData<T>,
+}
+
+impl<T, D> PostProcessor<T, D>
+where
+    T: RawFloat,
+    D: IDemosaic<T>,
+{
+    /// Creates a post-processor with the given demosaicer, as-shot white
+    /// balance, and camera-native [`OutputColorSpace::Raw`].
+    pub const fn new(demosaic: D) -> Self {
+        Self {
+            demosaic,
+            white_balance: None,
+            output_color: OutputColorSpace::Raw,
+            _mark: PhantomData,
+        }
+    }
+
+    /// Sets the target output color space.
+    pub const fn with_output_color(mut self, output_color: OutputColorSpace) -> Self {
+        self.output_color = output_color;
+        self
+    }
+
+    /// Sets an explicit white-balance override.
+    pub const fn with_white_balance(mut self, white_balance: WhiteSpec) -> Self {
+        self.white_balance = Some(white_balance);
+        self
+    }
 }
 
 impl<T, D, M> IPostProcessor<T, M> for PostProcessor<T, D>
@@ -63,42 +261,17 @@ where
         bayer_image: crate::MonoImage<T>,
         metadata: &M,
     ) -> Result<crate::RgbImage<T>, PostProcessError> {
-        let result = self
+        let plan = self
             .demosaic
             .demosaic(&bayer_image, metadata.bayer_pattern())?;
+        let op = resolve_color_op(
+            metadata.color_calibration(),
+            self.white_balance,
+            self.output_color,
+        )
+        .cast::<T>()?;
 
-        // Everything white-point dependent comes from the normalized
-        // calibration: gains, and camera -> XYZ D50 on raw values.
-        let transform = metadata.color_calibration().resolve();
-
-        if self.output_color == OutputColorSpace::Raw {
-            if gains_are_identity(&transform.gains) {
-                return Ok(result.collect());
-            }
-            let gains = cast_vec3::<T>(transform.gains)?;
-            return Ok(result.collect_with(|_y, row| {
-                for px in row.as_chunks_mut::<3>().0 {
-                    px[0] = px[0] * gains[0];
-                    px[1] = px[1] * gains[1];
-                    px[2] = px[2] * gains[2];
-                }
-            }));
-        }
-
-        // One 3x3 per pixel. `cam_to_xyz_d50` already includes the white
-        // balance, so no separate gain pass (that would balance twice).
-        let matrix = cast_matrix::<T>(multiply_3x3(
-            xyz_to_output(self.output_color),
-            transform.cam_to_xyz_d50,
-        ))?;
-        Ok(result.collect_with(|_y, row| {
-            for px in row.as_chunks_mut::<3>().0 {
-                let red = matrix[0][0] * px[0] + matrix[0][1] * px[1] + matrix[0][2] * px[2];
-                let green = matrix[1][0] * px[0] + matrix[1][1] * px[1] + matrix[1][2] * px[2];
-                let blue = matrix[2][0] * px[0] + matrix[2][1] * px[1] + matrix[2][2] * px[2];
-                *px = [red, green, blue];
-            }
-        }))
+        plan.render_with(|row| op.apply_row(row))
     }
 }
 
@@ -106,13 +279,7 @@ impl<T> Default for PostProcessor<T, Demosaic>
 where
     T: RawFloat,
 {
-    fn default() -> Self {
-        Self {
-            demosaic: Demosaic::Linear,
-            output_color: OutputColorSpace::Raw,
-            _mark: PhantomData,
-        }
-    }
+    fn default() -> Self { Self::new(Demosaic::default()) }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,11 +462,7 @@ mod tests {
     }
 
     fn processor(output_color: OutputColorSpace) -> PostProcessor<f32, Demosaic> {
-        PostProcessor {
-            demosaic: Demosaic::Linear,
-            output_color,
-            _mark: PhantomData,
-        }
+        PostProcessor::new(Demosaic::Linear).with_output_color(output_color)
     }
 
     fn gray() -> MonoImage<f32> { MonoImage::from_raw(8, 8, vec![0.1_f32; 8 * 8]).unwrap() }

@@ -1,27 +1,26 @@
 //! Generic TIFF container support used by Fornax RAW decoders.
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{self, File};
-use std::ops::Deref;
-use std::path::Path;
-use std::sync::Arc;
 
-use memmap2::Mmap;
+pub use fornax_io::{ByteOrder, ByteSource};
 use mischief_api::IDiagnosis;
 
 pub mod constants;
-#[cfg(feature = "raster")]
+#[cfg(feature = "image-io")]
 pub mod image;
 mod parser;
 #[cfg(feature = "raster")]
 pub mod raster;
-#[cfg(feature = "raster")]
+#[cfg(feature = "image-io")]
 mod reader;
 pub mod value;
 pub mod writer;
 
+pub use parser::TiffLimits;
 pub use value::{Tag, Value};
+
+/// Owned or memory-mapped backing storage for parsed TIFF bytes.
+pub type TiffSource = ByteSource;
 
 /// A TIFF image file directory.
 pub type Directory = BTreeMap<Tag, Value>;
@@ -39,70 +38,6 @@ impl DirectoryLookup for Directory {
     fn get(&self, tag: &Tag) -> Option<&Value> { Self::get(self, tag) }
 
     fn contains_key(&self, tag: &Tag) -> bool { Self::contains_key(self, tag) }
-}
-
-/// Owned backing storage for parsed TIFF bytes.
-#[derive(Clone)]
-pub enum TiffSource {
-    Owned(Arc<[u8]>),
-    Mapped(Arc<Mmap>),
-}
-
-impl TiffSource {
-    /// Opens a TIFF source, preferring a read-only memory map.
-    ///
-    /// # Errors
-    ///
-    /// Returns the file-open or fallback read error.
-    pub fn from_path(path: &Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        // The mapping is read-only. Truncating the file while it is in use can
-        // make later accesses fault, as with any memory map.
-        if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-            return Ok(Self::from_mmap(mmap));
-        }
-        fs::read(path).map(Self::from_vec)
-    }
-
-    /// Creates source storage from an owned vector without copying it.
-    pub fn from_vec(bytes: Vec<u8>) -> Self { Self::Owned(Arc::from(bytes)) }
-
-    /// Creates source storage from a read-only memory mapping.
-    pub fn from_mmap(mmap: Mmap) -> Self { Self::Mapped(Arc::new(mmap)) }
-}
-
-impl AsRef<[u8]> for TiffSource {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            Self::Mapped(mmap) => mmap,
-        }
-    }
-}
-
-impl Deref for TiffSource {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target { self.as_ref() }
-}
-
-impl fmt::Debug for TiffSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TiffSource")
-            .field("kind", &if self.is_mapped() { "mapped" } else { "owned" })
-            .field("len", &self.len())
-            .finish()
-    }
-}
-
-impl TiffSource {
-    const fn is_mapped(&self) -> bool {
-        match self {
-            Self::Owned(_) => false,
-            Self::Mapped(_) => true,
-        }
-    }
 }
 
 /// Parsed TIFF directories and their source bytes.
@@ -125,13 +60,6 @@ impl ParsedTiff {
     }
 }
 
-/// TIFF header byte order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ByteOrder {
-    Little,
-    Big,
-}
-
 /// TIFF parsing or writing failure.
 #[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
 #[diagnosis(display, error)]
@@ -139,29 +67,6 @@ pub struct TiffError(#[diagnosis(description)] Box<str>);
 
 impl TiffError {
     pub(crate) fn new(detail: impl Into<Box<str>>) -> Self { Self(detail.into()) }
-}
-
-#[cfg(all(test, unix))]
-mod source_tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use super::TiffSource;
-
-    #[test]
-    fn mapped_source_remains_readable_after_the_path_is_removed() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("fornax-tiff-map-{}-{unique}", std::process::id()));
-        std::fs::write(&path, b"mapped source").unwrap();
-
-        let source = TiffSource::from_path(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-
-        assert_eq!(&*source, b"mapped source");
-    }
 }
 
 /// Parses classic TIFF or BigTIFF directories.
@@ -172,6 +77,15 @@ pub fn parse(source: &[u8]) -> Result<ParsedTiff, TiffError> {
 /// Parses classic TIFF or BigTIFF directories from owned source storage.
 pub fn parse_source(source: TiffSource) -> Result<ParsedTiff, TiffError> {
     parser::parse_source(source)
+}
+
+/// Parses classic TIFF or BigTIFF directories from owned source storage with
+/// explicit traversal limits.
+pub fn parse_source_with_limits(
+    source: TiffSource,
+    limits: &TiffLimits,
+) -> Result<ParsedTiff, TiffError> {
+    parser::parse_source_with_limits(source, limits)
 }
 
 /// Parses one classic-TIFF image file directory at an absolute offset.

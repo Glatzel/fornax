@@ -41,6 +41,26 @@ impl Default for BmffLimits {
     }
 }
 
+impl BmffLimits {
+    /// Sets the maximum bytes accepted for one box.
+    pub const fn with_max_box_size(mut self, max_box_size: u64) -> Self {
+        self.max_box_size = max_box_size;
+        self
+    }
+
+    /// Sets the maximum number of boxes visited by one parse or lookup.
+    pub const fn with_max_boxes(mut self, max_boxes: usize) -> Self {
+        self.max_boxes = max_boxes;
+        self
+    }
+
+    /// Sets the maximum child nesting depth.
+    pub const fn with_max_depth(mut self, max_depth: u8) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+}
+
 /// One ISO-BMFF box header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BoxHeader {

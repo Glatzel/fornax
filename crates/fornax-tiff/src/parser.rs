@@ -281,7 +281,33 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Traversal limits for TIFF IFD parsing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TiffLimits {
+    /// Maximum number of IFDs visited during one parse.
+    pub max_ifds: usize,
+}
+
+impl Default for TiffLimits {
+    fn default() -> Self { Self { max_ifds: 1024 } }
+}
+
+impl TiffLimits {
+    /// Sets the maximum number of IFDs visited during one parse.
+    pub const fn with_max_ifds(mut self, max_ifds: usize) -> Self {
+        self.max_ifds = max_ifds;
+        self
+    }
+}
+
 pub fn parse_source(source: TiffSource) -> Result<ParsedTiff, TiffError> {
+    parse_source_with_limits(source, &TiffLimits::default())
+}
+
+pub fn parse_source_with_limits(
+    source: TiffSource,
+    limits: &TiffLimits,
+) -> Result<ParsedTiff, TiffError> {
     let directories = {
         let reader = Reader::new(source.as_ref())?;
         let first_ifd = reader.first_ifd()?;
@@ -295,6 +321,12 @@ pub fn parse_source(source: TiffSource) -> Result<ParsedTiff, TiffError> {
         while let Some(offset) = pending.pop_front() {
             if !visited.insert(offset) {
                 continue;
+            }
+            if directories.len() >= limits.max_ifds {
+                return Err(corrupt(format!(
+                    "TIFF IFD count exceeds limit ({})",
+                    limits.max_ifds
+                )));
             }
             let (metadata, next, children) = reader.parse_ifd(offset, 0)?;
             pending.extend(children);

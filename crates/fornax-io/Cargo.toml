@@ -1,0 +1,11 @@
+[package]
+name = "fornax-io"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["mmap"]
+mmap = ["dep:memmap2"]
+
+[dependencies]
+memmap2 = { workspace = true, optional = true }

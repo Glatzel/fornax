@@ -21,6 +21,26 @@ impl Default for SampleTableLimits {
     }
 }
 
+impl SampleTableLimits {
+    /// Sets the maximum entries in one table.
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Sets the maximum samples represented by one table.
+    pub const fn with_max_samples(mut self, max_samples: u64) -> Self {
+        self.max_samples = max_samples;
+        self
+    }
+
+    /// Sets the maximum samples in one chunk.
+    pub const fn with_max_samples_per_chunk(mut self, max_samples_per_chunk: u32) -> Self {
+        self.max_samples_per_chunk = max_samples_per_chunk;
+        self
+    }
+}
+
 /// Byte range of one sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sample {

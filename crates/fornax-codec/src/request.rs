@@ -5,7 +5,8 @@ use crate::sample_buffer::SampleBuffer;
 ///
 /// Vendor-specific algorithms implement [`crate::ICodecDecode`] in their vendor
 /// crates instead of adding variants here.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DecodeCompression {
     /// Samples are stored directly in the chunk payloads.
     Uncompressed,
@@ -45,6 +46,7 @@ pub struct Chunk {
 ///
 /// The selected codec value supplies the compression algorithm and any
 /// algorithm-specific parameters.
+#[derive(Clone, Debug)]
 pub struct DecodeRequest<'a> {
     /// Complete source buffer containing the chunk payloads.
     pub source: &'a [u8],
@@ -70,6 +72,7 @@ pub struct DecodeRequest<'a> {
 
 /// A raw sample encoding algorithm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EncodeCompression {
     /// Samples are stored directly in the chunk payloads.
     Uncompressed,
@@ -102,16 +105,10 @@ pub enum SampleFormat {
     Float,
 }
 
-/// Byte order used by direct sample storage.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ByteOrder {
-    /// Least-significant byte first.
-    Little,
-    /// Most-significant byte first.
-    Big,
-}
+pub use fornax_io::ByteOrder;
 
 /// Format-neutral description of one raw image encode.
+#[derive(Clone, Debug)]
 pub struct EncodeRequest<'a> {
     /// Mosaic to encode.
     pub image: &'a SampleBuffer,

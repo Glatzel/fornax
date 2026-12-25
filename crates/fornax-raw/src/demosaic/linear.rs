@@ -1,31 +1,41 @@
 use generic_num::num;
 
-use super::LazyDemosaic;
+use super::protocol::{IDemosaicPlan, render_row_streaming};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const CH_R: u8 = BayerChannel::R as u8;
 const CH_G: u8 = BayerChannel::GRedRow as u8;
 const CH_B: u8 = BayerChannel::B as u8;
 
-pub struct LinearLazy<'a, T> {
+pub struct LinearPlan<'a, T> {
     raw: &'a [T],
     width: u32,
     height: u32,
     pattern: BayerPattern,
 }
 
-impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for LinearLazy<'_, T> {
+impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for LinearPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        render_row_streaming(
+            self.width,
+            self.height,
+            |y0, out| self.fill_rows(y0, out),
+            post,
+        )
+    }
+}
+
+impl<T: RawFloat + Send + Sync> LinearPlan<'_, T> {
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
         let row_stride = self.width as usize * 3;
         for (dy, row) in out.chunks_exact_mut(row_stride).enumerate() {
-            self.fill_row(y0 + dy, row); // the previous per-row body, unchanged
+            self.fill_row(y0 + dy, row);
         }
     }
-}
-impl<T: RawFloat + Send + Sync> LinearLazy<'_, T> {
+
     fn fill_row(&self, y: usize, out: &mut [T]) {
         let (width, height) = (self.width, self.height);
         let (w, h) = (width as usize, height as usize);
@@ -248,15 +258,15 @@ where
 pub struct DemosaicLinear;
 
 impl DemosaicLinear {
-    pub fn lazy<'a, T>(
+    pub fn plan<'a, T>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<LinearLazy<'a, T>, DemosaicError>
+    ) -> Result<LinearPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
-        Ok(LinearLazy {
+        Ok(LinearPlan {
             raw: bayer.as_raw(),
             width: bayer.width(),
             height: bayer.height(),
@@ -275,8 +285,8 @@ mod tests {
     #[test]
     fn test_linear_rggb() -> mischief::Result<()> {
         let output = DemosaicLinear
-            .lazy(&image_3x3(), BayerPattern::RGGB)?
-            .collect();
+            .plan(&image_3x3(), BayerPattern::RGGB)?
+            .render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -284,8 +294,8 @@ mod tests {
     #[test]
     fn test_linear_bggr() -> mischief::Result<()> {
         let output = DemosaicLinear
-            .lazy(&image_3x3(), BayerPattern::BGGR)?
-            .collect();
+            .plan(&image_3x3(), BayerPattern::BGGR)?
+            .render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -293,8 +303,8 @@ mod tests {
     #[test]
     fn test_linear_grbg() -> mischief::Result<()> {
         let output = DemosaicLinear
-            .lazy(&image_3x3(), BayerPattern::GRBG)?
-            .collect();
+            .plan(&image_3x3(), BayerPattern::GRBG)?
+            .render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -302,8 +312,8 @@ mod tests {
     #[test]
     fn test_linear_gbrg() -> mischief::Result<()> {
         let output = DemosaicLinear
-            .lazy(&image_3x3(), BayerPattern::GBRG)?
-            .collect();
+            .plan(&image_3x3(), BayerPattern::GBRG)?
+            .render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }

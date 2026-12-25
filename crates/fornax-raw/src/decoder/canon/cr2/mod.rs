@@ -25,7 +25,7 @@ use crate::decoder::canon::invalid;
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, MonoImage, RawFloat, RawMosaic, crop_and_cast};
 
 /// A parsed Canon CR2 image.
@@ -114,6 +114,7 @@ impl Cr2Image {
         let SampleBuffer::U16(image) = codec.decode(&request).map_err(|error| match error {
             fornax_codec::CodecError::Unsupported(message) => DecodeError::Unsupported(message),
             fornax_codec::CodecError::InvalidInput(message) => DecodeError::InvalidInput(message),
+            other => DecodeError::Other(other.to_string().into()),
         })?
         else {
             return Err(invalid("Canon CR2 returned non-u16 samples"));
@@ -220,12 +221,10 @@ impl IDecoder for Cr2Image {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Self::process_metadata(self)
     }
+
+    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 impl IDecoderDng for Cr2Image {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
-}
-
-impl IDecoderEncoding for Cr2Image {
-    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }

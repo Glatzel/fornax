@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, MonoImage, RawFloat, RawMosaic};
 
 #[cfg(test)]
@@ -202,14 +202,12 @@ impl IDecoder for IiqImage {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Self::process_metadata(self)
     }
+
+    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 impl IDecoderDng for IiqImage {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
-}
-
-impl IDecoderEncoding for IiqImage {
-    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 const fn encoding_metadata_for_layout(layout: &RawLayout) -> EncodingMetadata {

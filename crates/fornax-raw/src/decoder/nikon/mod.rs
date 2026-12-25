@@ -7,7 +7,7 @@ use fornax_tiff::{Directory, ParsedTiff, TiffSource};
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, RawFloat, RawMosaic, crop_and_cast};
 
 mod codec;
@@ -125,14 +125,12 @@ impl IDecoder for NefImage {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Self::process_metadata(self)
     }
+
+    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 impl IDecoderDng for NefImage {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
-}
-
-impl IDecoderEncoding for NefImage {
-    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 fn encoding_metadata_for_layout(layout: &RawLayout) -> EncodingMetadata {

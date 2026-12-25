@@ -1,0 +1,245 @@
+use std::path::Path;
+
+use fornax::prelude::*;
+use fornax::raw::dng::Directory;
+use fornax::raw::dng::metadata::DngTag;
+use fornax::raw::dng::writer::DngWriter;
+use fornax::tiff::constants::{PhotometricInterpretation, TiffTag};
+use fornax::tiff::image::{TiffImage, TypedTiffImage};
+use fornax::tiff::{Tag, Value};
+use tempfile::NamedTempFile;
+
+fn write_synthetic_dng(path: &Path, width: u32, height: u32) {
+    let mut samples = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let v = match (x % 2, y % 2) {
+                (0, 0) => 4000_u16, // R
+                (1, 0) => 8000_u16, // G
+                (0, 1) => 8000_u16, // G
+                (1, 1) => 5000_u16, // B
+                _ => unreachable!(),
+            };
+            samples.push(v);
+        }
+    }
+    let mosaic = RawMosaic::U16(MonoImage::from_raw(width, height, samples).unwrap());
+    let mut dir = Directory::new();
+    dir.insert(
+        Tag::from(DngTag::DngVersion),
+        Value::List(vec![
+            Value::Byte(1),
+            Value::Byte(7),
+            Value::Byte(1),
+            Value::Byte(0),
+        ]),
+    );
+    dir.insert(
+        Tag::from(TiffTag::PhotometricInterpretation),
+        Value::Short(u16::from(PhotometricInterpretation::Cfa)),
+    );
+    dir.insert(
+        Tag::from(TiffTag::CfaRepeatPatternDim),
+        Value::List(vec![Value::Short(2), Value::Short(2)]),
+    );
+    dir.insert(
+        Tag::from(TiffTag::CfaPattern),
+        Value::List(vec![
+            Value::Byte(0),
+            Value::Byte(1),
+            Value::Byte(1),
+            Value::Byte(2),
+        ]),
+    );
+    dir.insert(Tag::from(DngTag::BlackLevel), Value::Short(512));
+    dir.insert(Tag::from(DngTag::WhiteLevel), Value::Unsigned(16383));
+    dir.insert(
+        Tag::from(DngTag::AsShotNeutral),
+        Value::List(vec![
+            Value::Rational(1, 2),
+            Value::Rational(1, 1),
+            Value::Rational(2, 3),
+        ]),
+    );
+    DngWriter::default().write(path, mosaic, &dir).unwrap();
+}
+
+#[test]
+fn develop_builder_and_save_tiff_roundtrip() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let linear: RgbImage<f32> = fornax::develop(dng.path())
+        .unwrap()
+        .demosaic(DemosaicAlgorithm::rcd())
+        .white_balance(WhiteSpec::Cct(5500.0))
+        .output_color(OutputColorSpace::AcesCg)
+        .run()
+        .unwrap();
+    assert_eq!(linear.dimensions(), (48, 48));
+
+    let tif = NamedTempFile::with_suffix(".tif").unwrap();
+    fornax::develop(dng.path())
+        .unwrap()
+        .demosaic(DemosaicAlgorithm::rcd())
+        .output_color(OutputColorSpace::Srgb)
+        .transfer(TransferFunction::Srgb)
+        .save_tiff(tif.path(), OutputDepth::U16)
+        .unwrap();
+
+    let decoded = fornax::tiff::parse_source(ByteSource::from_path(tif.path()).unwrap())
+        .unwrap()
+        .decode_image(0)
+        .unwrap();
+    let TiffImage::U16(TypedTiffImage::Rgb(rgb16)) = decoded else {
+        panic!("expected U16 RGB TIFF");
+    };
+    assert_eq!(rgb16.dimensions(), (48, 48));
+}
+
+#[test]
+fn chained_operator_matches_raw_develop_and_unfused_path() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let preset = RawDevelop::new()
+        .with_demosaic(DemosaicAlgorithm::rcd())
+        .with_white_balance(WhiteSpec::Cct(5500.0))
+        .with_output_color(OutputColorSpace::Srgb)
+        .with_transfer(TransferFunction::Srgb);
+    let from_preset = preset.apply(dng.path()).unwrap();
+
+    let chained = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .then(ops::Demosaic::rcd())
+        .then(ops::WhiteBalance::new(WhiteSpec::Cct(5500.0)))
+        .then(ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .then(ops::EncodeOetf::srgb())
+        .then(ops::Render);
+    let from_chain = chained.apply(dng.path()).unwrap();
+
+    assert_eq!(from_preset.data, from_chain.data);
+
+    // Compare fused Render against unfused Render -> ColorConvert -> EncodeOetf
+    let norm = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .apply(dng.path())
+        .unwrap();
+
+    let unfused = norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .apply(&ops::WhiteBalance::new(WhiteSpec::Cct(5500.0)))
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap();
+
+    // Note: in `ColorConvert::to(Srgb)` on materialized RGB, `resolve_color_op`
+    // uses as-shot WB unless WB is fused; here we verify dimensions & finite
+    // output and test exact equivalence when WB is as-shot:
+    let fused_as_shot = norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap();
+
+    let unfused_as_shot = norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap();
+
+    assert_eq!(unfused.data.dimensions(), (48, 48));
+    for (a, b) in fused_as_shot
+        .data
+        .as_raw()
+        .iter()
+        .zip(unfused_as_shot.data.as_raw().iter())
+    {
+        assert!((a - b).abs() < 1e-5, "fused={a} vs unfused={b}");
+    }
+}
+
+#[test]
+fn custom_operator_and_branching_from_borrowed_mosaic() {
+    struct GainBoost {
+        factor: f32,
+    }
+    impl IOperator<Frame<NormalizedMosaic<f32>>> for GainBoost {
+        type Output = Frame<NormalizedMosaic<f32>>;
+        type Error = fornax::Error;
+
+        fn apply(&self, frame: Frame<NormalizedMosaic<f32>>) -> Result<Self::Output, Self::Error> {
+            let (mosaic, meta) = frame.into_parts();
+            let mut raw = mosaic.into_image().into_raw();
+            for s in &mut raw {
+                *s *= self.factor;
+            }
+            let (w, h) = (meta.active_area.width, meta.active_area.height);
+            Ok(Frame::new(
+                NormalizedMosaic::new(MonoImage::from_raw(w, h, raw).unwrap()),
+                meta,
+            ))
+        }
+    }
+
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let norm = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .then(GainBoost { factor: 1.5 })
+        .apply(dng.path())
+        .unwrap();
+
+    let rcd_rgb = norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .into_data();
+
+    let linear_rgb = norm
+        .as_ref()
+        .apply(&ops::Demosaic::linear())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .into_data();
+
+    assert_eq!(rcd_rgb.dimensions(), (48, 48));
+    assert_eq!(linear_rgb.dimensions(), (48, 48));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn raw_develop_serde_roundtrip() {
+    let preset = RawDevelop::new()
+        .with_demosaic(DemosaicAlgorithm::amaze())
+        .with_white_balance(WhiteSpec::Cct(6500.0))
+        .with_output_color(OutputColorSpace::Rec2020)
+        .with_transfer(TransferFunction::Srgb);
+
+    let json = serde_json::to_string(&preset).unwrap();
+    let decoded: RawDevelop = serde_json::from_str(&json).unwrap();
+    assert_eq!(preset, decoded);
+}

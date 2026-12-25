@@ -1,7 +1,7 @@
-use std::marker::PhantomData;
 use std::path::{self, Path, PathBuf};
 use std::{fmt, fs};
 
+use fornax::transfer::{TransferFunction, quantize_u16};
 use fornax_raw::decoder::Decoder;
 use fornax_raw::dng::Directory;
 use fornax_raw::dng::metadata::{IDecoderDng, directory_to_json_value};
@@ -13,7 +13,6 @@ use fornax_raw::{RawError, RawFormat, RgbImage};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use mischief::{IDiagnosis, Severity};
-use num_traits::ToPrimitive;
 use rayon::prelude::*;
 
 use crate::config::{CliArgs, OutputFormat, ResolvedConfig, resolve_config};
@@ -189,7 +188,6 @@ enum OutputError {
     Image(#[diagnosis(from)] image::ImageError),
     #[diagnosis(transparent(foreign))]
     Json(#[diagnosis(from)] serde_json::Error),
-    Message(#[diagnosis(description)] Box<str>),
 }
 
 #[derive(Debug, IDiagnosis)]
@@ -313,15 +311,11 @@ where
     let cropped = decoder.cropped_mosaic()?;
     let metadata = decoder.process_metadata()?;
     let normalized = Preprocessor.process(cropped, &metadata.levels)?;
-    let processor = PostProcessor {
-        demosaic: config.demosaic,
-        output_color: if config.color_matrix {
-            OutputColorSpace::Srgb
-        } else {
-            OutputColorSpace::Raw
-        },
-        _mark: PhantomData,
-    };
+    let processor = PostProcessor::new(config.demosaic).with_output_color(if config.color_matrix {
+        OutputColorSpace::Srgb
+    } else {
+        OutputColorSpace::Raw
+    });
     let rgb = processor.process(normalized.into_image(), &metadata)?;
     create_parent(&job.output)?;
     match config.format {
@@ -339,22 +333,7 @@ where
 }
 
 fn write_tiff(image: &RgbImage<f32>, path: &Path) -> Result<(), ConvertError> {
-    let (width, height) = image.dimensions();
-    let samples = image
-        .as_raw()
-        .iter()
-        .map(|value| {
-            (value.clamp(0.0, 1.0) * f32::from(u16::MAX))
-                .round()
-                .to_u16()
-                .unwrap_or_default()
-        })
-        .collect();
-    let tiff = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(width, height, samples)
-        .ok_or_else(|| ConvertError::Output {
-            path: path.to_owned(),
-            source: OutputError::Message("RGB dimensions are inconsistent".into()),
-        })?;
+    let tiff = quantize_u16(image);
     tiff.save(path).map_err(|source| ConvertError::Output {
         path: path.to_owned(),
         source: source.into(),
@@ -366,10 +345,7 @@ fn write_jpeg(image: &RgbImage<f32>, path: &Path, quality: u8) -> Result<(), Con
     let pixels: Vec<u8> = image
         .as_raw()
         .iter()
-        .map(|value| {
-            let encoded = srgb_encode(value.clamp(0.0, 1.0));
-            (encoded * 255.0).round() as u8
-        })
+        .map(|value| (TransferFunction::Srgb.encode_sample(*value) * 255.0).round() as u8)
         .collect();
     let file = fs::File::create(path).map_err(|source| ConvertError::Output {
         path: path.to_owned(),
@@ -381,14 +357,6 @@ fn write_jpeg(image: &RgbImage<f32>, path: &Path, quality: u8) -> Result<(), Con
             path: path.to_owned(),
             source: source.into(),
         })
-}
-
-fn srgb_encode(value: f32) -> f32 {
-    if value <= 0.003_130_8 {
-        12.92 * value
-    } else {
-        1.055_f32.mul_add(value.powf(1.0 / 2.4), -0.055)
-    }
 }
 
 fn create_parent(path: &Path) -> Result<(), ConvertError> {

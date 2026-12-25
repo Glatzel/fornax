@@ -247,6 +247,7 @@ where
         ValueAccessError::Missing => invalid(format!("{tag} is missing")),
         ValueAccessError::InvalidType => invalid(format!("{tag} has an invalid numeric type")),
         ValueAccessError::Overflow => invalid(format!("{tag} exceeds the platform address space")),
+        other => invalid(format!("{tag}: {other}")),
     })
 }
 

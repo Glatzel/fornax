@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use fornax_core::{MonoImage, RgbImage};
+use fornax_core::{MonoImage, Rect, RgbImage};
 use num_traits::Float;
 
 use crate::error::{PostProcessError, PreprocessError};
@@ -40,6 +40,20 @@ impl RawMosaic {
             Self::U16(image_buffer) => image_buffer.dimensions(),
             Self::U32(image_buffer) => image_buffer.dimensions(),
             Self::F32(image_buffer) => image_buffer.dimensions(),
+        }
+    }
+
+    /// Crops to `active_area` and casts raw samples to `T`, consuming `self`
+    /// so the raw mosaic buffer can be dropped eagerly.
+    pub fn crop_and_cast<T: RawFloat>(
+        self,
+        active_area: Rect,
+    ) -> Result<CroppedMosaic<T>, PreprocessError> {
+        match self {
+            Self::U8(image) => crate::crop_and_cast(image, active_area),
+            Self::U16(image) => crate::crop_and_cast(image, active_area),
+            Self::U32(image) => crate::crop_and_cast(image, active_area),
+            Self::F32(image) => crate::crop_and_cast(image, active_area),
         }
     }
 }

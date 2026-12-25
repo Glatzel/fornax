@@ -33,7 +33,7 @@ pub(crate) use request::FujiCfa;
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, MonoImage, RawFloat, RawMosaic, crop_and_cast};
 
 #[cfg(test)]
@@ -294,14 +294,12 @@ impl IDecoder for RafImage {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Self::process_metadata(self)
     }
+
+    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 impl IDecoderDng for RafImage {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
-}
-
-impl IDecoderEncoding for RafImage {
-    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 fn encoding_metadata_for_layout(layout: &container::RawLayout) -> EncodingMetadata {
@@ -329,6 +327,7 @@ fn codec_error(error: fornax_codec::CodecError) -> DecodeError {
     match error {
         fornax_codec::CodecError::InvalidInput(detail) => DecodeError::InvalidInput(detail),
         fornax_codec::CodecError::Unsupported(detail) => DecodeError::Unsupported(detail),
+        other => DecodeError::Other(other.to_string().into()),
     }
 }
 

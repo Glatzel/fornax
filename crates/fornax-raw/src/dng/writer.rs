@@ -34,6 +34,7 @@ impl From<fornax_tiff::TiffError> for DngWriteError {
 /// );
 /// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DngWriterCompression {
     /// Uncompressed strip storage.
     Uncompressed,
@@ -531,6 +532,7 @@ fn codec_write_error(error: fornax_codec::CodecError) -> DngWriteError {
         fornax_codec::CodecError::Unsupported(detail) => {
             DngWriteError::WriteUnsupported { operation: detail }
         }
+        other => DngWriteError::Other(other.to_string().into()),
     }
 }
 

@@ -564,7 +564,7 @@ impl<'a> RasterRequest<'a> {
     /// assert_eq!(request.compression(), DecodeCompression::Uncompressed);
     /// # Ok::<(), fornax_tiff::raster::RasterError>(())
     /// ```
-    pub fn compression(&self) -> DecodeCompression { self.compression.clone() }
+    pub fn compression(&self) -> DecodeCompression { self.compression }
 
     /// Returns the parsed raster layout.
     ///
@@ -734,6 +734,7 @@ impl<'a> RasterRequest<'a> {
 /// ```
 #[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
 #[diagnosis(display, error)]
+#[non_exhaustive]
 pub enum RasterError {
     /// A required TIFF tag is absent.
     #[diagnosis(description = "{0} is missing")]

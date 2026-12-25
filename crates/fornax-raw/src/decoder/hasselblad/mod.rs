@@ -34,7 +34,7 @@ use fornax_tiff::Directory;
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, MonoImage, RawFloat, RawMosaic, crop_and_cast};
 
 /// A parsed Hasselblad 3FR image.
@@ -234,14 +234,12 @@ impl IDecoder for HasselbladImage {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Self::process_metadata(self)
     }
+
+    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 impl IDecoderDng for HasselbladImage {
     fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
-}
-
-impl IDecoderEncoding for HasselbladImage {
-    fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
 const fn encoding_metadata_for_layout(layout: &container::RawLayout) -> EncodingMetadata {
@@ -267,6 +265,7 @@ fn codec_error(error: fornax_codec::CodecError) -> DecodeError {
     match error {
         fornax_codec::CodecError::InvalidInput(detail) => DecodeError::InvalidInput(detail),
         fornax_codec::CodecError::Unsupported(detail) => DecodeError::Unsupported(detail),
+        other => DecodeError::Other(other.to_string().into()),
     }
 }
 

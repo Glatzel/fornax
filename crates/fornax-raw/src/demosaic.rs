@@ -12,16 +12,18 @@ mod protocol;
 mod rcd;
 mod vng;
 
+use std::fmt;
 use std::num::NonZeroU8;
+use std::str::FromStr;
 
-use amaze::DemosaicAmaze;
-use dht::DemosaicDht;
-use linear::{DemosaicLinear, LinearLazy};
-use lmmse::DemosaicLmmse;
-use ppg::{DemosaicPpg, PpgLazy};
-pub use protocol::{IDemosaic, LazyDemosaic};
-use rcd::{DemosaicRcd, RcdLazy};
-use vng::{DemosaicVng, VngLazy};
+use amaze::{AmazePlan, DemosaicAmaze};
+use dht::{DemosaicDht, DhtPlan};
+use linear::{DemosaicLinear, LinearPlan};
+use lmmse::{DemosaicLmmse, LmmsePlan};
+use ppg::{DemosaicPpg, PpgPlan};
+pub use protocol::{IDemosaic, IDemosaicPlan};
+use rcd::{DemosaicRcd, RcdPlan};
+use vng::{DemosaicVng, VngPlan};
 
 use crate::error::DemosaicError;
 use crate::{BayerPattern, MonoImage, RawFloat};
@@ -39,6 +41,8 @@ use crate::{BayerPattern, MonoImage, RawFloat};
 /// assert_eq!(Demosaic::default(), Demosaic::rcd());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Demosaic {
     /// Aliasing minimization and zipper elimination.
     Amaze(AmazeOptions),
@@ -75,6 +79,7 @@ impl Default for Demosaic {
 /// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AmazeOptions {
     /// Square tile size (including the 16-pixel border halo on each side).
     /// Must be even and at least 36.
@@ -108,6 +113,7 @@ impl Default for AmazeOptions {
 /// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DhtOptions {
     /// Square tile size (including the 10-pixel border halo on each side).
     /// Must be even and at least 24.
@@ -141,6 +147,7 @@ impl Default for DhtOptions {
 /// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RcdOptions {
     /// Square tile size (including the 10-pixel border halo on each side).
     /// Must be even and at least 22.
@@ -173,6 +180,7 @@ impl Default for RcdOptions {
 /// assert_eq!(opts.tile_size, LmmseOptions::DEFAULT_TILE_SIZE);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LmmseOptions {
     /// Post-interpolation median and refinement pass selection.
     pub mode: LmmseMode,
@@ -206,6 +214,7 @@ impl Default for LmmseOptions {
 /// assert_eq!(LmmseMode::default(), LmmseMode::Median);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LmmseMode {
     /// Directional LMMSE interpolation without median or refinement passes.
     Basic,
@@ -263,47 +272,96 @@ impl Demosaic {
     /// assert_eq!(Demosaic::lmmse(), Demosaic::Lmmse(LmmseOptions::DEFAULT));
     /// ```
     pub const fn lmmse() -> Self { Self::Lmmse(LmmseOptions::DEFAULT) }
+
+    /// All built-in demosaic algorithms with their default options.
+    pub const ALL: [Self; 8] = [
+        Self::amaze(),
+        Self::dht(),
+        Self::Linear,
+        Self::lmmse(),
+        Self::Ppg,
+        Self::rcd(),
+        Self::Vng,
+        Self::Vng4,
+    ];
+
+    /// Returns the canonical lowercase identifier for this algorithm.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Amaze(_) => "amaze",
+            Self::Dht(_) => "dht",
+            Self::Linear => "linear",
+            Self::Lmmse(_) => "lmmse",
+            Self::Ppg => "ppg",
+            Self::Rcd(_) => "rcd",
+            Self::Vng => "vng",
+            Self::Vng4 => "vng4",
+        }
+    }
 }
 
-pub enum AnyLazy<'a, T: RawFloat> {
-    Amaze(buffer::DenseLazy<T>),
-    Dht(buffer::DenseLazy<T>),
-    Linear(LinearLazy<'a, T>),
-    Lmmse(buffer::DenseLazy<T>),
-    Ppg(PpgLazy<'a, T>),
-    Rcd(RcdLazy<'a, T>),
-    Vng(VngLazy<'a, T>),
-    Vng4(VngLazy<'a, T>),
+impl fmt::Display for Demosaic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
-impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for AnyLazy<'_, T> {
+impl FromStr for Demosaic {
+    type Err = DemosaicError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "amaze" => Ok(Self::amaze()),
+            "dht" => Ok(Self::dht()),
+            "linear" => Ok(Self::Linear),
+            "lmmse" => Ok(Self::lmmse()),
+            "ppg" => Ok(Self::Ppg),
+            "rcd" => Ok(Self::rcd()),
+            "vng" => Ok(Self::Vng),
+            "vng4" => Ok(Self::Vng4),
+            _ => Err(DemosaicError::InvalidInput(
+                format!("unknown demosaic algorithm '{value}'").into(),
+            )),
+        }
+    }
+}
+
+pub enum AnyDemosaicPlan<'a, T: RawFloat> {
+    Amaze(AmazePlan<'a, T>),
+    Dht(DhtPlan<'a, T>),
+    Linear(LinearPlan<'a, T>),
+    Lmmse(LmmsePlan<'a, T>),
+    Ppg(PpgPlan<'a, T>),
+    Rcd(RcdPlan<'a, T>),
+    Vng(VngPlan<'a, T>),
+    Vng4(VngPlan<'a, T>),
+}
+
+impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for AnyDemosaicPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Linear(l) => l.dimensions(),
             Self::Ppg(p) => p.dimensions(),
             Self::Rcd(r) => r.dimensions(),
             Self::Vng(v) | Self::Vng4(v) => v.dimensions(),
-            Self::Amaze(d) | Self::Dht(d) | Self::Lmmse(d) => d.dimensions(),
+            Self::Amaze(a) => a.dimensions(),
+            Self::Dht(d) => d.dimensions(),
+            Self::Lmmse(m) => m.dimensions(),
         }
     }
 
-    fn fill_rows(&self, y0: usize, out: &mut [T]) {
+    fn render_with(
+        self,
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<crate::RgbImage<T>, DemosaicError> {
         match self {
-            Self::Linear(l) => l.fill_rows(y0, out),
-            Self::Ppg(p) => p.fill_rows(y0, out),
-            Self::Rcd(r) => r.fill_rows(y0, out),
-            Self::Vng(v) | Self::Vng4(v) => v.fill_rows(y0, out),
-            Self::Amaze(d) | Self::Dht(d) | Self::Lmmse(d) => d.fill_rows(y0, out),
-        }
-    }
-
-    fn collect_with(&self, post: impl Fn(usize, &mut [T]) + Sync) -> crate::RgbImage<T> {
-        match self {
-            Self::Linear(l) => l.collect_with(post),
-            Self::Ppg(p) => p.collect_with(post),
-            Self::Rcd(r) => r.collect_with(post),
-            Self::Vng(v) | Self::Vng4(v) => v.collect_with(post),
-            Self::Amaze(d) | Self::Dht(d) | Self::Lmmse(d) => d.collect_with(post),
+            Self::Linear(l) => l.render_with(post),
+            Self::Ppg(p) => p.render_with(post),
+            Self::Rcd(r) => r.render_with(post),
+            Self::Vng(v) | Self::Vng4(v) => v.render_with(post),
+            Self::Amaze(a) => a.render_with(post),
+            Self::Dht(d) => d.render_with(post),
+            Self::Lmmse(m) => m.render_with(post),
         }
     }
 }
@@ -311,30 +369,30 @@ impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for AnyLazy<'_, T> {
 impl<T: RawFloat + Send + Sync> IDemosaic<T> for Demosaic {
     #[allow(
         refining_impl_trait,
-        reason = "callers holding a concrete `Demosaic` should be able to name `AnyLazy`"
+        reason = "callers holding a concrete `Demosaic` should be able to name `AnyDemosaicPlan`"
     )]
     fn demosaic<'a>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<AnyLazy<'a, T>, DemosaicError> {
+    ) -> Result<AnyDemosaicPlan<'a, T>, DemosaicError> {
         Ok(match self {
             Self::Amaze(options) => {
-                AnyLazy::Amaze(DemosaicAmaze.lazy_with_options(bayer, pattern, *options)?)
+                AnyDemosaicPlan::Amaze(DemosaicAmaze.plan_with_options(bayer, pattern, *options)?)
             }
             Self::Dht(options) => {
-                AnyLazy::Dht(DemosaicDht.lazy_with_options(bayer, pattern, *options)?)
+                AnyDemosaicPlan::Dht(DemosaicDht.plan_with_options(bayer, pattern, *options)?)
             }
-            Self::Linear => AnyLazy::Linear(DemosaicLinear.lazy(bayer, pattern)?),
+            Self::Linear => AnyDemosaicPlan::Linear(DemosaicLinear.plan(bayer, pattern)?),
             Self::Lmmse(options) => {
-                AnyLazy::Lmmse(DemosaicLmmse.lazy_with_options(bayer, pattern, *options)?)
+                AnyDemosaicPlan::Lmmse(DemosaicLmmse.plan_with_options(bayer, pattern, *options)?)
             }
-            Self::Ppg => AnyLazy::Ppg(DemosaicPpg.lazy(bayer, pattern)?),
+            Self::Ppg => AnyDemosaicPlan::Ppg(DemosaicPpg.plan(bayer, pattern)?),
             Self::Rcd(options) => {
-                AnyLazy::Rcd(DemosaicRcd.lazy_with_options(bayer, pattern, *options)?)
+                AnyDemosaicPlan::Rcd(DemosaicRcd.plan_with_options(bayer, pattern, *options)?)
             }
-            Self::Vng => AnyLazy::Vng(DemosaicVng.lazy(bayer, pattern, false)?),
-            Self::Vng4 => AnyLazy::Vng4(DemosaicVng.lazy(bayer, pattern, true)?),
+            Self::Vng => AnyDemosaicPlan::Vng(DemosaicVng.plan(bayer, pattern, false)?),
+            Self::Vng4 => AnyDemosaicPlan::Vng4(DemosaicVng.plan(bayer, pattern, true)?),
         })
     }
 }
@@ -374,7 +432,7 @@ mod rust_algorithm_tests {
                 Demosaic::Vng4,
             ];
             for algorithm in algorithms {
-                let output = algorithm.demosaic(&image, BayerPattern::RGGB)?.collect();
+                let output = algorithm.demosaic(&image, BayerPattern::RGGB)?.render()?;
                 for y in 16..48 {
                     for x in 16..48 {
                         let pixel = output.get_pixel(x, y);
@@ -423,10 +481,10 @@ mod rust_algorithm_tests {
         let image = MonoImage::from_raw(16, 16, samples).unwrap();
         let vng = Demosaic::Vng
             .demosaic(&image, BayerPattern::GBRG)?
-            .collect();
+            .render()?;
         let vng4 = Demosaic::Vng4
             .demosaic(&image, BayerPattern::GBRG)?
-            .collect();
+            .render()?;
         assert_ne!(vng, vng4);
         assert!((vng4.get_pixel(8, 8)[1] - 0.6).abs() < 1e-12);
         Ok(())
@@ -436,7 +494,7 @@ mod rust_algorithm_tests {
     fn reference_algorithms_preserve_uniform_mosaics() -> mischief::Result<()> {
         let image = MonoImage::from_raw(64, 64, vec![0.25_f32; 64 * 64]).unwrap();
         for algorithm in RUST_ALGORITHMS {
-            let output = algorithm.demosaic(&image, BayerPattern::RGGB)?.collect();
+            let output = algorithm.demosaic(&image, BayerPattern::RGGB)?.render()?;
             for y in 16..48 {
                 for x in 16..48 {
                     assert!(
@@ -461,7 +519,7 @@ mod rust_algorithm_tests {
             .collect::<Vec<_>>();
         let image = MonoImage::from_raw(64, 64, samples).unwrap();
         for algorithm in RUST_ALGORITHMS {
-            let output = algorithm.demosaic(&image, BayerPattern::GRBG)?.collect();
+            let output = algorithm.demosaic(&image, BayerPattern::GRBG)?.render()?;
             for y in 16..48 {
                 for x in 16..48 {
                     let channel = match image_channel(BayerPattern::GRBG, x, y) {

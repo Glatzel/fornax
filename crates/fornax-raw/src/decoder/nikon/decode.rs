@@ -88,5 +88,6 @@ fn codec_error(error: fornax_codec::CodecError) -> DecodeError {
     match error {
         fornax_codec::CodecError::InvalidInput(detail) => DecodeError::InvalidInput(detail),
         fornax_codec::CodecError::Unsupported(detail) => DecodeError::Unsupported(detail),
+        other => DecodeError::Other(other.to_string().into()),
     }
 }
