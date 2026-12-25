@@ -13,11 +13,11 @@ use generic_num::num;
 use rayon::prelude::*;
 
 use super::DhtOptions;
-use super::buffer::{channel, dense_from_vec};
+use super::buffer::channel;
 use super::numerics::normalization_scale;
-use super::protocol::{IDemosaicPlan, alloc_rgb_thp_vec, apply_post_in_place};
+use super::protocol::{IDemosaicPlan, TileTarget, split_tile_targets, validate_rgb_dst_len};
 use crate::error::DemosaicError;
-use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerPattern, MonoImage, RawFloat};
 
 const BORDER: usize = 10;
 const MIN_TILE_SIZE: usize = 2 * BORDER + 4;
@@ -48,19 +48,49 @@ where
 {
     fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
         let width = self.image.width() as usize;
         let height = self.image.height() as usize;
-        let output = render(
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
+        render(
             self.image.as_raw(),
             width,
             height,
             self.pattern,
             self.options.tile_size,
-        )?;
-        let mut image = dense_from_vec(self.image.width(), self.image.height(), output);
-        apply_post_in_place(&mut image, post);
-        Ok(image)
+            dst,
+            |row_buf, row_len, out| {
+                let _ = (row_buf, row_len);
+                post(out);
+            },
+            |row| Some(row),
+        );
+        Ok(())
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
+        render(
+            self.image.as_raw(),
+            width,
+            height,
+            self.pattern,
+            self.options.tile_size,
+            dst,
+            |row_buf, row_len, out| write_segment(&mut row_buf[..row_len], out),
+            |_| None,
+        );
+        Ok(())
     }
 }
 
@@ -122,6 +152,7 @@ struct DhtScratch<T> {
     rgb: Vec<[T; 3]>,
     dir_a: Vec<u8>,
     dir_b: Vec<u8>,
+    row_buf: Vec<T>,
 }
 
 impl<T: RawFloat> DhtScratch<T> {
@@ -132,6 +163,7 @@ impl<T: RawFloat> DhtScratch<T> {
             rgb: vec![[T::zero(); 3]; len],
             dir_a: vec![0; len],
             dir_b: vec![0; len],
+            row_buf: vec![T::zero(); tile_size * 3],
         }
     }
 
@@ -142,22 +174,17 @@ impl<T: RawFloat> DhtScratch<T> {
     }
 }
 
-struct DhtTileOutput<T> {
-    x_tile: usize,
-    y_tile: usize,
-    core_w: usize,
-    core_h: usize,
-    pixels: Vec<T>,
-}
-
-fn render<T>(
+#[allow(clippy::too_many_arguments)]
+fn render<T, Out: Send>(
     input: &[T],
     width: usize,
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-) -> Result<Vec<T>, DemosaicError>
-where
+    dst: &mut [Out],
+    emit_row: impl Fn(&mut [T], usize, &mut [Out]) + Sync,
+    direct_row: impl Fn(&mut [Out]) -> Option<&mut [T]> + Sync,
+) where
     T: RawFloat + Send + Sync,
 {
     let scale = normalization_scale(input);
@@ -165,73 +192,59 @@ where
     let core = tile_size - 2 * BORDER;
     let tiles_x = width.div_ceil(core);
     let tiles_y = height.div_ceil(core);
-    let tile_coords = (0..tiles_y)
-        .flat_map(|ty| (0..tiles_x).map(move |tx| (tx, ty)))
-        .collect::<Vec<_>>();
-
-    let tile_outputs: Vec<DhtTileOutput<T>> = tile_coords
-        .into_par_iter()
-        .map_init(
-            || DhtScratch::<T>::new(tile_size),
-            |scratch, (tx, ty)| {
-                process_tile(
-                    input, width, height, pattern, tile_size, core, tx, ty, scale, inv_scale,
-                    scratch,
-                )
-            },
-        )
+    let row_ranges: Vec<(usize, usize)> = (0..tiles_y)
+        .map(|ty| (ty * core, ((ty + 1) * core).min(height)))
         .collect();
+    let col_ranges: Vec<(usize, usize)> = (0..tiles_x)
+        .map(|tx| (tx * core, ((tx + 1) * core).min(width)))
+        .collect();
+    let targets = split_tile_targets(dst, width, &row_ranges, &col_ranges);
 
-    let mut output = alloc_rgb_thp_vec(width as u32, height as u32)?;
-    for tile in tile_outputs {
-        for dy in 0..tile.core_h {
-            let dst_start = ((tile.y_tile + dy) * width + tile.x_tile) * 3;
-            let src_start = dy * tile.core_w * 3;
-            let len = tile.core_w * 3;
-            output[dst_start..dst_start + len]
-                .copy_from_slice(&tile.pixels[src_start..src_start + len]);
-        }
-    }
-
-    // Preserve measured CFA samples bit-exactly.
-    for y in 0..height {
-        let row_offset = y * width;
-        for x in 0..width {
-            let ch = channel(pattern, x as u32, y as u32);
-            let idx = row_offset + x;
-            output[idx * 3 + ch] = input[idx];
-        }
-    }
-
-    Ok(output)
+    targets.into_par_iter().for_each_init(
+        || DhtScratch::<T>::new(tile_size),
+        |scratch, target| {
+            process_tile(
+                input,
+                width,
+                height,
+                pattern,
+                tile_size,
+                target,
+                scale,
+                inv_scale,
+                scratch,
+                &emit_row,
+                &direct_row,
+            );
+        },
+    );
 }
 
 #[allow(
     clippy::too_many_arguments,
     reason = "tile worker coordinates and scale factors are explicit"
 )]
-fn process_tile<T>(
+fn process_tile<T, Out>(
     input: &[T],
     width: usize,
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-    core: usize,
-    tx: usize,
-    ty: usize,
+    mut target: TileTarget<'_, Out>,
     scale: T,
     inv_scale: T,
     scratch: &mut DhtScratch<T>,
-) -> DhtTileOutput<T>
-where
+    emit_row: &impl Fn(&mut [T], usize, &mut [Out]),
+    direct_row: &impl Fn(&mut [Out]) -> Option<&mut [T]>,
+) where
     T: RawFloat,
 {
     scratch.clear();
     let ts = tile_size;
-    let x_tile = tx * core;
-    let y_tile = ty * core;
-    let core_w = core.min(width - x_tile);
-    let core_h = core.min(height - y_tile);
+    let x_tile = target.col_start;
+    let y_tile = target.row_start;
+    let core_w = target.col_end - x_tile;
+    let _core_h = target.rows.len();
 
     let rx = (0..ts)
         .map(|tc| reflect_index(x_tile as isize + tc as isize - BORDER as isize, width))
@@ -548,23 +561,35 @@ where
         }
     }
 
-    let mut pixels = Vec::with_capacity(core_w * core_h * 3);
-    for dy in 0..core_h {
-        let row_base = (BORDER + dy) * ts + BORDER;
-        for dx in 0..core_w {
-            let px = scratch.rgb[row_base + dx];
-            pixels.push(px[0] * scale);
-            pixels.push(px[1] * scale);
-            pixels.push(px[2] * scale);
-        }
-    }
+    let row_len = core_w * 3;
+    let row_buf = &mut scratch.row_buf;
 
-    DhtTileOutput {
-        x_tile,
-        y_tile,
-        core_w,
-        core_h,
-        pixels,
+    for (dy, dst_row) in target.rows.iter_mut().enumerate() {
+        let y = y_tile + dy;
+        let row_base = (BORDER + dy) * ts + BORDER;
+        let input_row = &input[y * width + x_tile..y * width + x_tile + core_w];
+        if let Some(out_t) = direct_row(dst_row) {
+            for dx in 0..core_w {
+                let px = scratch.rgb[row_base + dx];
+                let mut out_px = [px[0] * scale, px[1] * scale, px[2] * scale];
+                let ch = channel(pattern, (x_tile + dx) as u32, y as u32);
+                out_px[ch] = input_row[dx];
+                let off = dx * 3;
+                out_t[off..off + 3].copy_from_slice(&out_px);
+            }
+            emit_row(row_buf, row_len, dst_row);
+        } else {
+            let buf = &mut row_buf[..row_len];
+            for dx in 0..core_w {
+                let px = scratch.rgb[row_base + dx];
+                let mut out_px = [px[0] * scale, px[1] * scale, px[2] * scale];
+                let ch = channel(pattern, (x_tile + dx) as u32, y as u32);
+                out_px[ch] = input_row[dx];
+                let off = dx * 3;
+                buf[off..off + 3].copy_from_slice(&out_px);
+            }
+            emit_row(row_buf, row_len, dst_row);
+        }
     }
 }
 

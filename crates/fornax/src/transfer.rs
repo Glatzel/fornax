@@ -146,6 +146,36 @@ pub enum OutputDepth {
     F32,
 }
 
+/// Quantizes a slice of normalized float RGB samples to `u8` (`[0, 1]`
+/// clamped and rounded).
+#[inline]
+pub fn quantize_slice_u8<T>(src: &[T], dst: &mut [u8])
+where
+    T: image::Primitive + Float,
+{
+    assert_eq!(src.len(), dst.len(), "quantize slice lengths must match");
+    let scale: T = num!(255.0);
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        let v = (s.clamp(T::zero(), T::one()) * scale).round();
+        *d = num_traits::cast(v).unwrap_or(0);
+    }
+}
+
+/// Quantizes a slice of normalized float RGB samples to `u16` (`[0, 1]`
+/// clamped and rounded).
+#[inline]
+pub fn quantize_slice_u16<T>(src: &[T], dst: &mut [u16])
+where
+    T: image::Primitive + Float,
+{
+    assert_eq!(src.len(), dst.len(), "quantize slice lengths must match");
+    let scale: T = num!(65535.0);
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        let v = (s.clamp(T::zero(), T::one()) * scale).round();
+        *d = num_traits::cast(v).unwrap_or(0);
+    }
+}
+
 /// Quantizes a normalized RGB float image into 8-bit unsigned samples
 /// (`[0, 1]` clamped and rounded).
 pub fn quantize_u8<T>(image: &RgbImage<T>) -> RgbImage<u8>
@@ -154,16 +184,11 @@ where
 {
     let (width, height) = image.dimensions();
     let src = image.as_raw();
-    let mut dst = vec![0_u8; src.len()];
-    let scale: T = num!(255.0);
+    let mut dst =
+        fornax_large_alloc::zeroed_samples(src.len()).unwrap_or_else(|_| vec![0_u8; src.len()]);
     dst.par_chunks_mut(65536)
         .zip(src.par_chunks(65536))
-        .for_each(|(out, inp)| {
-            for (d, s) in out.iter_mut().zip(inp.iter()) {
-                let v = (s.clamp(T::zero(), T::one()) * scale).round();
-                *d = num_traits::cast(v).unwrap_or(0);
-            }
-        });
+        .for_each(|(out, inp)| quantize_slice_u8(inp, out));
     RgbImage::from_raw(width, height, dst).expect("quantized buffer dimensions match input")
 }
 
@@ -175,15 +200,10 @@ where
 {
     let (width, height) = image.dimensions();
     let src = image.as_raw();
-    let mut dst = vec![0_u16; src.len()];
-    let scale: T = num!(65535.0);
+    let mut dst =
+        fornax_large_alloc::zeroed_samples(src.len()).unwrap_or_else(|_| vec![0_u16; src.len()]);
     dst.par_chunks_mut(65536)
         .zip(src.par_chunks(65536))
-        .for_each(|(out, inp)| {
-            for (d, s) in out.iter_mut().zip(inp.iter()) {
-                let v = (s.clamp(T::zero(), T::one()) * scale).round();
-                *d = num_traits::cast(v).unwrap_or(0);
-            }
-        });
+        .for_each(|(out, inp)| quantize_slice_u16(inp, out));
     RgbImage::from_raw(width, height, dst).expect("quantized buffer dimensions match input")
 }

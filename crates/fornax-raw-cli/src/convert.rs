@@ -1,14 +1,14 @@
 use std::path::{self, Path, PathBuf};
 use std::{fmt, fs};
 
-use fornax::transfer::{TransferFunction, quantize_u16};
+use fornax::transfer::{TransferFunction, quantize_slice_u8, quantize_slice_u16};
 use fornax_raw::decoder::Decoder;
+use fornax_raw::demosaic::{IDemosaic, IDemosaicPlan};
 use fornax_raw::dng::Directory;
 use fornax_raw::dng::metadata::{IDecoderDng, directory_to_json_value};
 use fornax_raw::dng::writer::DngWriter;
-use fornax_raw::postprocessor::{OutputColorSpace, PostProcessor};
-use fornax_raw::preprocessor::Preprocessor;
-use fornax_raw::protocol::{IDecoder, IPostProcessor, IPreprocessor};
+use fornax_raw::postprocessor::{OutputColorSpace, resolve_color_op};
+use fornax_raw::protocol::IDecoder;
 use fornax_raw::{RawError, RawFormat, RgbImage};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
@@ -308,19 +308,64 @@ fn render_with<D>(
 where
     D: IDecoderDng,
 {
-    let cropped = decoder.cropped_mosaic()?;
     let metadata = decoder.process_metadata()?;
-    let normalized = Preprocessor.process(cropped, &metadata.levels)?;
-    let processor = PostProcessor::new(config.demosaic).with_output_color(if config.color_matrix {
+    let normalized = decoder.normalized_mosaic::<f32>()?;
+    let output_color = if config.color_matrix {
         OutputColorSpace::Srgb
     } else {
         OutputColorSpace::Raw
-    });
-    let rgb = processor.process(normalized.into_image(), &metadata)?;
+    };
+    let op = resolve_color_op(&metadata.color_calibration, None, output_color).cast::<f32>()?;
+    let (width, height) = normalized.image().dimensions();
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(RawError::ImageTooLarge {
+            width: width as usize,
+            height: height as usize,
+        })?;
+    let plan = config
+        .demosaic
+        .demosaic(normalized.image(), metadata.bayer_pattern)?;
+
     create_parent(&job.output)?;
     match config.format {
-        OutputFormat::Tiff => write_tiff(&rgb, &job.output)?,
-        OutputFormat::Jpeg => write_jpeg(&rgb, &job.output, config.jpeg_quality)?,
+        OutputFormat::Tiff => {
+            let mut buf: Vec<u16> = fornax::large_alloc::zeroed_samples(len).map_err(|e| {
+                RawError::Other(format!("TIFF buffer allocation failed: {e}").into())
+            })?;
+            plan.render_into_mapped(&mut buf, |src, dst| {
+                op.apply_row(src);
+                quantize_slice_u16(src, dst);
+            })?;
+            let tiff = RgbImage::from_raw(width, height, buf)
+                .expect("quantized buffer dimensions match mosaic");
+            tiff.save(&job.output)
+                .map_err(|source| ConvertError::Output {
+                    path: job.output.clone(),
+                    source: source.into(),
+                })?;
+        }
+        OutputFormat::Jpeg => {
+            let mut pixels: Vec<u8> = fornax::large_alloc::zeroed_samples(len).map_err(|e| {
+                RawError::Other(format!("JPEG buffer allocation failed: {e}").into())
+            })?;
+            plan.render_into_mapped(&mut pixels, |src, dst| {
+                op.apply_row(src);
+                TransferFunction::Srgb.encode_slice(src);
+                quantize_slice_u8(src, dst);
+            })?;
+            let file = fs::File::create(&job.output).map_err(|source| ConvertError::Output {
+                path: job.output.clone(),
+                source: source.into(),
+            })?;
+            JpegEncoder::new_with_quality(file, config.jpeg_quality)
+                .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
+                .map_err(|source| ConvertError::Output {
+                    path: job.output.clone(),
+                    source: source.into(),
+                })?;
+        }
         OutputFormat::Dng => unreachable!("raw DNG conversion has a separate path"),
     }
     if config.metadata_json {
@@ -330,33 +375,6 @@ where
         input: job.input.clone(),
         output: job.output.clone(),
     })
-}
-
-fn write_tiff(image: &RgbImage<f32>, path: &Path) -> Result<(), ConvertError> {
-    let tiff = quantize_u16(image);
-    tiff.save(path).map_err(|source| ConvertError::Output {
-        path: path.to_owned(),
-        source: source.into(),
-    })
-}
-
-fn write_jpeg(image: &RgbImage<f32>, path: &Path, quality: u8) -> Result<(), ConvertError> {
-    let (width, height) = image.dimensions();
-    let pixels: Vec<u8> = image
-        .as_raw()
-        .iter()
-        .map(|value| (TransferFunction::Srgb.encode_sample(*value) * 255.0).round() as u8)
-        .collect();
-    let file = fs::File::create(path).map_err(|source| ConvertError::Output {
-        path: path.to_owned(),
-        source: source.into(),
-    })?;
-    JpegEncoder::new_with_quality(file, quality)
-        .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
-        .map_err(|source| ConvertError::Output {
-            path: path.to_owned(),
-            source: source.into(),
-        })
 }
 
 fn create_parent(path: &Path) -> Result<(), ConvertError> {

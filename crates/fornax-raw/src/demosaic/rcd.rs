@@ -9,10 +9,10 @@ use rayon::prelude::*;
 
 use super::RcdOptions;
 use super::numerics::normalization_scale;
-use super::ppg::DemosaicPpg;
-use super::protocol::{IDemosaicPlan, apply_post_in_place};
+use super::ppg::{DemosaicPpg, PpgPlan};
+use super::protocol::{IDemosaicPlan, TileTarget, split_tile_targets, validate_rgb_dst_len};
 use crate::error::DemosaicError;
-use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerPattern, MonoImage, RawFloat};
 
 const BORDER: usize = 10;
 const MARGIN: usize = 9;
@@ -30,10 +30,55 @@ where
 {
     fn dimensions(&self) -> (u32, u32) { self.bayer.dimensions() }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
-        let mut image = render(self.bayer, self.pattern, self.options)?;
-        apply_post_in_place(&mut image, post);
-        Ok(image)
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        let (width, height) = self.bayer.dimensions();
+        validate_rgb_dst_len(width, height, dst.len())?;
+        let w = width as usize;
+        let h = height as usize;
+        if w < 2 * BORDER || h < 2 * BORDER {
+            return DemosaicPpg
+                .plan(self.bayer, self.pattern)?
+                .render_into(dst, post);
+        }
+        process_image(
+            self.bayer,
+            self.pattern,
+            self.options.tile_size,
+            dst,
+            |row_buf, row_len, out| {
+                let _ = (row_buf, row_len);
+                post(out);
+            },
+            |row| Some(row),
+        )
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        let (width, height) = self.bayer.dimensions();
+        validate_rgb_dst_len(width, height, dst.len())?;
+        let w = width as usize;
+        let h = height as usize;
+        if w < 2 * BORDER || h < 2 * BORDER {
+            return DemosaicPpg
+                .plan(self.bayer, self.pattern)?
+                .render_into_mapped(dst, write_segment);
+        }
+        process_image(
+            self.bayer,
+            self.pattern,
+            self.options.tile_size,
+            dst,
+            |row_buf, row_len, out| write_segment(&mut row_buf[..row_len], out),
+            |_| None,
+        )
     }
 }
 
@@ -79,28 +124,6 @@ impl DemosaicRcd {
     }
 }
 
-fn render<T>(
-    bayer: &MonoImage<T>,
-    pattern: BayerPattern,
-    options: RcdOptions,
-) -> Result<RgbImage<T>, DemosaicError>
-where
-    T: RawFloat + Send + Sync,
-{
-    let mut image = DemosaicPpg.plan(bayer, pattern)?.render()?;
-    if image.width() >= (2 * BORDER) as u32 && image.height() >= (2 * BORDER) as u32 {
-        process_image(
-            bayer.as_raw(),
-            image.as_mut(),
-            bayer.width() as usize,
-            bayer.height() as usize,
-            pattern,
-            options.tile_size,
-        );
-    }
-    Ok(image)
-}
-
 struct RcdScratch<T> {
     cfa: Vec<T>,
     vh: Vec<T>,
@@ -111,6 +134,7 @@ struct RcdScratch<T> {
     rgb: Vec<[T; 3]>,
     vertical_hp: Vec<T>,
     horizontal_hp: Vec<T>,
+    row_buf: Vec<T>,
 }
 
 impl<T: RawFloat> RcdScratch<T> {
@@ -126,6 +150,7 @@ impl<T: RawFloat> RcdScratch<T> {
             rgb: vec![[T::zero(); 3]; tile_area],
             vertical_hp: vec![T::zero(); 3 * (tile_size - 8)],
             horizontal_hp: vec![T::zero(); tile_size],
+            row_buf: vec![T::zero(); tile_size * 3],
         }
     }
 
@@ -142,24 +167,22 @@ impl<T: RawFloat> RcdScratch<T> {
     }
 }
 
-struct TileCoreOutput<T> {
-    first_row: usize,
-    last_row: usize,
-    first_col: usize,
-    last_col: usize,
-    pixels: Vec<T>,
-}
-
-fn process_image<T>(
-    raw: &[T],
-    output: &mut [T],
-    width: usize,
-    height: usize,
+fn process_image<T, Out: Send>(
+    bayer: &MonoImage<T>,
     pattern: BayerPattern,
     tile_size: usize,
-) where
+    dst: &mut [Out],
+    emit_row: impl Fn(&mut [T], usize, &mut [Out]) + Sync,
+    direct_row: impl Fn(&mut [Out]) -> Option<&mut [T]> + Sync,
+) -> Result<(), DemosaicError>
+where
     T: RawFloat + Send + Sync,
 {
+    let width = bayer.width() as usize;
+    let height = bayer.height() as usize;
+    let raw = bayer.as_raw();
+    let ppg = DemosaicPpg.plan(bayer, pattern)?;
+
     let tile_core = tile_size - 2 * BORDER;
     let vertical_tiles = 1 + height.saturating_sub(2 * BORDER + 1) / tile_core;
     let horizontal_tiles = 1 + width.saturating_sub(2 * BORDER + 1) / tile_core;
@@ -167,48 +190,60 @@ fn process_image<T>(
     let signal_scale = normalization_scale(raw);
     let inv_scale = T::one() / signal_scale;
 
-    let coords: Vec<(usize, usize)> = (0..vertical_tiles)
-        .flat_map(|ty| (0..horizontal_tiles).map(move |tx| (ty, tx)))
+    let row_ranges: Vec<(usize, usize)> = (0..vertical_tiles)
+        .map(|ty| {
+            let r0 = if ty == 0 { 0 } else { ty * tile_core + BORDER };
+            let r1 = if ty + 1 == vertical_tiles {
+                height
+            } else {
+                (ty + 1) * tile_core + BORDER
+            };
+            (r0, r1)
+        })
+        .collect();
+    let col_ranges: Vec<(usize, usize)> = (0..horizontal_tiles)
+        .map(|tx| {
+            let c0 = if tx == 0 { 0 } else { tx * tile_core + BORDER };
+            let c1 = if tx + 1 == horizontal_tiles {
+                width
+            } else {
+                (tx + 1) * tile_core + BORDER
+            };
+            (c0, c1)
+        })
         .collect();
 
-    let cores: Vec<TileCoreOutput<T>> = coords
-        .into_par_iter()
-        .map_init(
-            || RcdScratch::new(tile_size),
-            |scratch, (tile_y, tile_x)| {
-                process_tile(
-                    scratch,
-                    raw,
-                    width,
-                    height,
-                    pattern,
-                    tile_size,
-                    tile_core,
-                    vertical_tiles,
-                    horizontal_tiles,
-                    tile_y,
-                    tile_x,
-                    signal_scale,
-                    inv_scale,
-                )
-            },
-        )
-        .collect();
-
-    for core in cores {
-        let core_cols = core.last_col - core.first_col;
-        for (dy, row) in (core.first_row..core.last_row).enumerate() {
-            let src_start = dy * core_cols * 3;
-            let dst_start = (row * width + core.first_col) * 3;
-            output[dst_start..dst_start + core_cols * 3]
-                .copy_from_slice(&core.pixels[src_start..src_start + core_cols * 3]);
-        }
-    }
+    let targets = split_tile_targets(dst, width, &row_ranges, &col_ranges);
+    targets.into_par_iter().for_each_init(
+        || RcdScratch::new(tile_size),
+        |scratch, target| {
+            process_tile(
+                scratch,
+                raw,
+                &ppg,
+                width,
+                height,
+                pattern,
+                tile_size,
+                tile_core,
+                vertical_tiles,
+                horizontal_tiles,
+                target,
+                signal_scale,
+                inv_scale,
+                &emit_row,
+                &direct_row,
+            );
+        },
+    );
+    Ok(())
 }
 
-fn process_tile<T>(
+#[allow(clippy::too_many_arguments)]
+fn process_tile<T, Out>(
     scratch: &mut RcdScratch<T>,
     raw: &[T],
+    ppg: &PpgPlan<'_, T>,
     width: usize,
     height: usize,
     pattern: BayerPattern,
@@ -216,13 +251,13 @@ fn process_tile<T>(
     tile_core: usize,
     vertical_tiles: usize,
     horizontal_tiles: usize,
-    tile_y: usize,
-    tile_x: usize,
+    mut target: TileTarget<'_, Out>,
     signal_scale: T,
     inv_scale: T,
-) -> TileCoreOutput<T>
-where
-    T: RawFloat,
+    emit_row: &impl Fn(&mut [T], usize, &mut [Out]),
+    direct_row: &impl Fn(&mut [Out]) -> Option<&mut [T]>,
+) where
+    T: RawFloat + Send + Sync,
 {
     scratch.clear();
     let cfa = &mut scratch.cfa;
@@ -241,6 +276,14 @@ where
     let quarter: T = num!(0.25);
     let three: T = num!(3);
     let six: T = num!(6);
+
+    let tile_y = target.tile_y;
+    let tile_x = target.tile_x;
+    let band_r0 = target.row_start;
+    let band_r1 = band_r0 + target.rows.len();
+    let band_c0 = target.col_start;
+    let band_c1 = target.col_end;
+    let band_cols = band_c1 - band_c0;
 
     let row_start = tile_y * tile_core;
     let col_start = tile_x * tile_core;
@@ -559,38 +602,106 @@ where
         }
     }
 
-    let first_row = row_start + if tile_y == 0 { MARGIN } else { BORDER };
-    let last_row = row_end
-        - if tile_y + 1 == vertical_tiles {
-            MARGIN
+    let rcd_r0 = if tile_y == 0 { MARGIN } else { band_r0 };
+    let rcd_r1 = if tile_y + 1 == vertical_tiles {
+        height - MARGIN
+    } else {
+        band_r1
+    };
+    let rcd_c0 = if tile_x == 0 { MARGIN } else { band_c0 };
+    let rcd_c1 = if tile_x + 1 == horizontal_tiles {
+        width - MARGIN
+    } else {
+        band_c1
+    };
+
+    let row_buf = &mut scratch.row_buf;
+    let row_len = band_cols * 3;
+    for (dy, dst_row) in target.rows.iter_mut().enumerate() {
+        let row = band_r0 + dy;
+        if let Some(out_t) = direct_row(dst_row) {
+            fill_rcd_row(
+                row,
+                band_c0,
+                band_c1,
+                rcd_r0,
+                rcd_r1,
+                rcd_c0,
+                rcd_c1,
+                row_start,
+                col_start,
+                tile_size,
+                width,
+                pattern,
+                raw,
+                rgb,
+                ppg,
+                signal_scale,
+                out_t,
+            );
+            emit_row(row_buf, row_len, dst_row);
         } else {
-            BORDER
-        };
-    let first_col = col_start + if tile_x == 0 { MARGIN } else { BORDER };
-    let last_col = col_end
-        - if tile_x + 1 == horizontal_tiles {
-            MARGIN
-        } else {
-            BORDER
-        };
-    let mut pixels = Vec::with_capacity((last_row - first_row) * (last_col - first_col) * 3);
-    for row in first_row..last_row {
-        for col in first_col..last_col {
-            let index = (row - row_start) * tile_size + col - col_start;
-            let [r, g, b] = rgb[index];
-            let mut out_rgb = [r * signal_scale, g * signal_scale, b * signal_scale];
-            out_rgb[color_index(pattern.channel_at(col as u32, row as u32))] =
-                raw[row * width + col];
-            pixels.extend_from_slice(&out_rgb);
+            fill_rcd_row(
+                row,
+                band_c0,
+                band_c1,
+                rcd_r0,
+                rcd_r1,
+                rcd_c0,
+                rcd_c1,
+                row_start,
+                col_start,
+                tile_size,
+                width,
+                pattern,
+                raw,
+                rgb,
+                ppg,
+                signal_scale,
+                &mut row_buf[..row_len],
+            );
+            emit_row(row_buf, row_len, dst_row);
         }
     }
+}
 
-    TileCoreOutput {
-        first_row,
-        last_row,
-        first_col,
-        last_col,
-        pixels,
+#[allow(clippy::too_many_arguments)]
+fn fill_rcd_row<T: RawFloat + Send + Sync>(
+    row: usize,
+    band_c0: usize,
+    band_c1: usize,
+    rcd_r0: usize,
+    rcd_r1: usize,
+    rcd_c0: usize,
+    rcd_c1: usize,
+    row_start: usize,
+    col_start: usize,
+    tile_size: usize,
+    width: usize,
+    pattern: BayerPattern,
+    raw: &[T],
+    rgb: &[[T; 3]],
+    ppg: &PpgPlan<'_, T>,
+    signal_scale: T,
+    out: &mut [T],
+) {
+    if row < rcd_r0 || row >= rcd_r1 {
+        ppg.fill_row_range(row, band_c0, band_c1, out);
+        return;
+    }
+    if band_c0 < rcd_c0 {
+        ppg.fill_row_range(row, band_c0, rcd_c0, &mut out[..(rcd_c0 - band_c0) * 3]);
+    }
+    for col in rcd_c0..rcd_c1 {
+        let index = (row - row_start) * tile_size + col - col_start;
+        let [r, g, b] = rgb[index];
+        let mut out_rgb = [r * signal_scale, g * signal_scale, b * signal_scale];
+        out_rgb[color_index(pattern.channel_at(col as u32, row as u32))] = raw[row * width + col];
+        let off = (col - band_c0) * 3;
+        out[off..off + 3].copy_from_slice(&out_rgb);
+    }
+    if rcd_c1 < band_c1 {
+        ppg.fill_row_range(row, rcd_c1, band_c1, &mut out[(rcd_c1 - band_c0) * 3..]);
     }
 }
 

@@ -56,6 +56,21 @@ impl RawMosaic {
             Self::F32(image) => crate::crop_and_cast(image, active_area),
         }
     }
+
+    /// Crops to `active_area`, casts raw samples to `T`, and normalizes
+    /// black/white levels in one parallel pass, consuming `self`.
+    pub fn crop_and_normalize<T: RawFloat>(
+        self,
+        active_area: Rect,
+        levels: &Levels,
+    ) -> Result<NormalizedMosaic<T>, PreprocessError> {
+        match self {
+            Self::U8(image) => crate::crop_cast::crop_and_normalize(image, active_area, levels),
+            Self::U16(image) => crate::crop_cast::crop_and_normalize(image, active_area, levels),
+            Self::U32(image) => crate::crop_cast::crop_and_normalize(image, active_area, levels),
+            Self::F32(image) => crate::crop_cast::crop_and_normalize(image, active_area, levels),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

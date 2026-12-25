@@ -63,12 +63,19 @@ default) adds `TiffImage` IO via `fornax-core` and `image`;
 ## Pipeline flow
 
 ```text
-RAW file -> IDecoder::decode -> raw_mosaic / process_metadata / cropped_mosaic<T>
-         -> Preprocessor -> NormalizedMosaic<T> -> PostProcessor -> RgbImage<T>
+RAW file -> IDecoder::decode -> raw_mosaic / process_metadata / normalized_mosaic<T>
+         -> (CropCast -> NormalizeLevels | Preprocessor) -> NormalizedMosaic<T>
+         -> IDemosaicPlan (render_into / render_into_mapped) -> RgbImage<T | u8 | u16>
 ```
 
-- `Preprocessor` subtracts repeating black levels and optional row/column deltas,
-  then normalizes by the remaining white-level range.
+- `RawMosaic::crop_and_normalize` (and `PendingMosaic` -> `NormalizeLevels`)
+  fuses active-area cropping, float casting, and black/white level normalization
+  into one parallel pass; `Preprocessor` remains available for already-cropped
+  mosaics.
+- `IDemosaicPlan` executes tiled and row-streaming demosaicers directly into
+  caller-owned `T` (`render_into`) or mapped `Out` (`render_into_mapped`)
+  buffers while fusing `WhiteBalance`, `ColorConvert`, `MapRows`, `EncodeOetf`,
+  and `Quantize` in one parallel pass.
 - `PostProcessor::default()` runs `Rcd` demosaicing and applies green-normalized
   white-balance coefficients when present; `fornax-raw-cli` also defaults to `Rcd`.
 - `PostProcessor` can emit camera-native RGB (default) or convert scene-linear
