@@ -1,5 +1,9 @@
 //! Ergonomic high-level imports for [`fornax`](crate).
 
+pub use fornax_colour::{
+    ChromaticAdaptationTransform, ColourNode, ConversionGraph, ConversionPlan, Illuminant,
+    MermaidDirection, MermaidOptions, RgbSpace, RouteFormat,
+};
 pub use fornax_core::{MonoImage, MultiPlaneImage, Rect, RgbImage, RgbaImage, UvImage};
 pub use fornax_io::{ByteOrder, ByteSource};
 #[cfg(feature = "raw")]

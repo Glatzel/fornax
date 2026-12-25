@@ -98,6 +98,57 @@ fn develop_builder_and_save_tiff_roundtrip() {
 }
 
 #[test]
+fn convert_colour_operator_transforms_rgb_frame() {
+    let op = ops::ConvertColour::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
+    let img = RgbImage::<f32>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+    let frame = Frame::new(img, ());
+    let out = op.apply(frame).unwrap().into_data();
+    let px = out.as_raw();
+    assert!((px[0] - 1.0).abs() < 2e-4);
+    assert!(px[1].abs() < 2e-4);
+    assert!(px[2].abs() < 2e-4);
+}
+
+#[test]
+fn develop_builder_colour_target_and_route_printing() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let builder = fornax::develop(dng.path())
+        .unwrap()
+        .demosaic(DemosaicAlgorithm::rcd())
+        .colour_target(&ColourNode::display_p3())
+        .unwrap();
+
+    let route = builder.colour_route(RouteFormat::Mermaid).unwrap();
+    assert!(route.starts_with("flowchart LR"));
+    assert!(route.contains("Display P3"));
+
+    let img: RgbImage<f32> = builder.run().unwrap();
+    assert_eq!(img.dimensions(), (48, 48));
+    assert!(img.as_raw().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn fused_pipeline_with_convert_colour_from_xyz_d50() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    let pipeline = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .then(ops::Demosaic::rcd())
+        .then(ops::WhiteBalance::as_shot())
+        .then(ops::ColorConvert::to(OutputColorSpace::Xyz))
+        .then(ops::ConvertColour::from_xyz_d50(&ColourNode::oklab()).unwrap())
+        .then(ops::Render);
+
+    let frame = pipeline.apply(dng.path()).unwrap();
+    assert_eq!(frame.data.dimensions(), (48, 48));
+    assert!(frame.data.as_raw().iter().all(|v| v.is_finite()));
+}
+
+#[test]
 fn chained_operator_matches_raw_develop_and_unfused_path() {
     let dng = NamedTempFile::with_suffix(".dng").unwrap();
     write_synthetic_dng(dng.path(), 48, 48);

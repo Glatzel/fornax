@@ -22,9 +22,10 @@ rejected before preprocessing.
 | `fornax-bmff` | Bounded ISO-BMFF boxes, FullBoxes, UUID payloads, and sample tables. | None |
 | `fornax-large-alloc` | Linux `alloc_zeroed` + `MADV_HUGEPAGE` hints for large owned buffers. | None |
 | `fornax-codec` | Format-neutral decode/encode requests, `SampleBuffer`, `ICodecDecode`/`ICodecEncode`, predictors, Huffman, generic codecs. | `fornax-core`, `fornax-io`, `fornax-large-alloc` |
+| `fornax-colour` | Colourimetry primitives, CATs, transfer functions, RGB/CIE/Oklab/HSV/YCbCr models, automatic conversion graph with 3x3 fusion, and Mermaid/Unicode/DOT route printing. | `fornax-core` (opt) |
 | `fornax-tiff` | Generic TIFF tags, values, directories, classic/BigTIFF parser, classic-TIFF writer, `raster` codec bridge, `image-io` (`TiffImage`). | `fornax-io`, `fornax-codec` (`raster`), `fornax-core` (`image-io`) |
 | `fornax-raw` | Shared raw contracts, DNG decoder/writer, 7 unconditional vendor decoders, preprocess, demosaic, post-process, public facade. | `fornax-core`, `fornax-io`, `fornax-bmff`, `fornax-codec`, `fornax-large-alloc`, `fornax-tiff` |
-| `fornax` | High-level umbrella facade: `develop()`, `Frame`, `IOperator`/`IOperatorExt`, `ops`, `presets`, and low-level re-exports. | `fornax-io`, `fornax-core`, `fornax-bmff`, `fornax-codec`, `fornax-large-alloc`, `fornax-tiff` (opt), `fornax-raw` (opt) |
+| `fornax` | High-level umbrella facade: `develop()`, `Frame`, `IOperator`/`IOperatorExt`, `ops`, `presets`, and low-level re-exports. | `fornax-io`, `fornax-core`, `fornax-bmff`, `fornax-codec`, `fornax-colour`, `fornax-large-alloc`, `fornax-tiff` (opt), `fornax-raw` (opt) |
 | `fornax-raw-cli` | Standalone `fornax-raw` batch CLI for DNG, TIFF/JPEG, and metadata JSON. | `fornax`, `fornax-raw` |
 | `compare-demosaic` | Synthetic demosaic evaluation runner. | `fornax-raw`, `fornax-tiff`, `fornax-devtool` |
 | `decoder-tracker` | Manual sharded raw.pixls.us regression tracker and golden manifest/hash tool. | `fornax-raw`, `fornax-tiff` |

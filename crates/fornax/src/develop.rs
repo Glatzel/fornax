@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use fornax_colour::{ColourNode, ConversionGraph, ConversionPlan, RouteFormat};
 use fornax_core::RgbImage;
 use fornax_raw::decoder::Decoder;
 use fornax_raw::demosaic::{Demosaic, IDemosaic, IDemosaicPlan};
@@ -24,6 +25,7 @@ pub struct DevelopBuilder {
     white_balance: Option<WhiteSpec>,
     output_color: OutputColorSpace,
     transfer: TransferFunction,
+    colour_plan: Option<ConversionPlan>,
 }
 
 impl DevelopBuilder {
@@ -36,6 +38,7 @@ impl DevelopBuilder {
             white_balance: None,
             output_color: OutputColorSpace::Raw,
             transfer: TransferFunction::Linear,
+            colour_plan: None,
         })
     }
 
@@ -63,6 +66,46 @@ impl DevelopBuilder {
         self
     }
 
+    /// Routes camera output through CIE XYZ (D50 PCS) into any `fornax-colour`
+    /// target node on the default [`ConversionGraph`].
+    pub fn colour_target(mut self, target: &ColourNode) -> Result<Self, Error> {
+        let plan = fornax_colour::plan(&ColourNode::xyz_d50(), target)?;
+        self.output_color = OutputColorSpace::Xyz;
+        self.transfer = TransferFunction::Linear;
+        self.colour_plan = Some(plan);
+        Ok(self)
+    }
+
+    /// Routes camera output through CIE XYZ (D50 PCS) into any `fornax-colour`
+    /// target node using a custom [`ConversionGraph`].
+    pub fn colour_target_with(
+        mut self,
+        graph: &ConversionGraph,
+        target: &ColourNode,
+    ) -> Result<Self, Error> {
+        let plan = graph.plan(&ColourNode::xyz_d50(), target)?;
+        self.output_color = OutputColorSpace::Xyz;
+        self.transfer = TransferFunction::Linear;
+        self.colour_plan = Some(plan);
+        Ok(self)
+    }
+
+    /// Attaches an explicit [`ConversionPlan`] applied after `output_color`
+    /// and before `transfer`.
+    pub fn colour_plan(mut self, plan: ConversionPlan) -> Self {
+        self.colour_plan = Some(plan);
+        self
+    }
+
+    /// Returns the attached [`ConversionPlan`], if any.
+    pub const fn active_colour_plan(&self) -> Option<&ConversionPlan> { self.colour_plan.as_ref() }
+
+    /// Formats the attached [`ConversionPlan`] route in `format`, or `None` if
+    /// no `fornax-colour` plan is attached.
+    pub fn colour_route(&self, format: RouteFormat) -> Option<String> {
+        self.colour_plan.as_ref().map(|p| p.format_route(format))
+    }
+
     /// Executes the pipeline and returns the developed [`RgbImage`] alongside
     /// [`ProcessMetadata`].
     pub fn run_frame<T: RawFloat + Send + Sync>(
@@ -79,11 +122,15 @@ impl DevelopBuilder {
         )
         .cast::<T>()?;
         let transfer = self.transfer;
+        let colour_plan = self.colour_plan;
         let plan = self
             .demosaic
             .demosaic(normalized.image(), meta.bayer_pattern)?;
         let rgb = plan.render_with(|row| {
             op.apply_row(row);
+            if let Some(ref cp) = colour_plan {
+                apply_colour_plan_row(cp, row);
+            }
             transfer.encode_slice(row);
         })?;
         Ok(Frame::new(rgb, meta))
@@ -111,6 +158,7 @@ impl DevelopBuilder {
                 )
                 .cast::<f32>()?;
                 let transfer = self.transfer;
+                let colour_plan = self.colour_plan;
                 let (w, h) = normalized.image().dimensions();
                 let len = (w as usize)
                     .checked_mul(h as usize)
@@ -124,6 +172,9 @@ impl DevelopBuilder {
                     .demosaic(normalized.image(), meta.bayer_pattern)?;
                 plan.render_into_mapped(&mut dst, |src, out| {
                     op.apply_row(src);
+                    if let Some(ref cp) = colour_plan {
+                        let _ = cp.convert_slice_f32(src);
+                    }
                     transfer.encode_slice(src);
                     quantize_slice_u8(src, out);
                 })?;
@@ -144,6 +195,7 @@ impl DevelopBuilder {
                 )
                 .cast::<f32>()?;
                 let transfer = self.transfer;
+                let colour_plan = self.colour_plan;
                 let (w, h) = normalized.image().dimensions();
                 let len = (w as usize)
                     .checked_mul(h as usize)
@@ -157,6 +209,9 @@ impl DevelopBuilder {
                     .demosaic(normalized.image(), meta.bayer_pattern)?;
                 plan.render_into_mapped(&mut dst, |src, out| {
                     op.apply_row(src);
+                    if let Some(ref cp) = colour_plan {
+                        let _ = cp.convert_slice_f32(src);
+                    }
                     transfer.encode_slice(src);
                     quantize_slice_u16(src, out);
                 })?;
@@ -172,5 +227,29 @@ impl DevelopBuilder {
         let writer = fornax_tiff::writer::TiffWriter::new(std::io::BufWriter::new(file))?;
         writer.write_image(&tiff_img, &fornax_tiff::writer::TiffWriteOptions::default())?;
         Ok(())
+    }
+}
+
+fn apply_colour_plan_row<T: RawFloat>(plan: &ConversionPlan, row: &mut [T]) {
+    for px in row.as_chunks_mut::<3>().0 {
+        let Some(r) = num_traits::cast::<T, f64>(px[0]) else {
+            continue;
+        };
+        let Some(g) = num_traits::cast::<T, f64>(px[1]) else {
+            continue;
+        };
+        let Some(b) = num_traits::cast::<T, f64>(px[2]) else {
+            continue;
+        };
+        let out = plan.convert([r, g, b]);
+        if let (Some(r_out), Some(g_out), Some(b_out)) = (
+            num_traits::cast::<f64, T>(out[0]),
+            num_traits::cast::<f64, T>(out[1]),
+            num_traits::cast::<f64, T>(out[2]),
+        ) {
+            px[0] = r_out;
+            px[1] = g_out;
+            px[2] = b_out;
+        }
     }
 }

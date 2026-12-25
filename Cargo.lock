@@ -806,6 +806,7 @@ version = "0.0.17"
 dependencies = [
  "fornax-bmff",
  "fornax-codec",
+ "fornax-colour",
  "fornax-core",
  "fornax-io",
  "fornax-large-alloc",
@@ -845,6 +846,20 @@ dependencies = [
  "weezl 0.2.1",
  "zstd",
  "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "fornax-colour"
+version = "0.0.17"
+dependencies = [
+ "fornax-core",
+ "image 0.25.9",
+ "mischief",
+ "mischief-api",
+ "rayon",
+ "rstest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

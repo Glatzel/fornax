@@ -129,6 +129,82 @@ where
     }
 }
 
+/// Applies a compiled [`fornax_colour::ConversionPlan`] to an [`RgbImage`] or
+/// fuses it into a pending demosaic pipeline.
+#[derive(Clone, Debug)]
+pub struct ConvertColour {
+    /// Compiled colour conversion plan.
+    pub plan: fornax_colour::ConversionPlan,
+}
+
+impl ConvertColour {
+    /// Wraps an existing [`fornax_colour::ConversionPlan`].
+    pub const fn new(plan: fornax_colour::ConversionPlan) -> Self { Self { plan } }
+
+    /// Plans a conversion route between `source` and `target` on the default
+    /// [`fornax_colour::ConversionGraph`].
+    pub fn between(
+        source: &fornax_colour::ColourNode,
+        target: &fornax_colour::ColourNode,
+    ) -> Result<Self, Error> {
+        Ok(Self::new(fornax_colour::plan(source, target)?))
+    }
+
+    /// Parses `source` and `target` node names and plans a conversion route on
+    /// the default [`fornax_colour::ConversionGraph`].
+    pub fn between_str(source: &str, target: &str) -> Result<Self, Error> {
+        Ok(Self::new(fornax_colour::plan_str(source, target)?))
+    }
+
+    /// Plans a conversion route from CIE XYZ (D50 PCS, matching
+    /// [`OutputColorSpace::Xyz`](fornax_raw::postprocessor::OutputColorSpace::Xyz))
+    /// to `target`.
+    pub fn from_xyz_d50(target: &fornax_colour::ColourNode) -> Result<Self, Error> {
+        Self::between(&fornax_colour::ColourNode::xyz_d50(), target)
+    }
+
+    /// Returns a reference to the underlying [`fornax_colour::ConversionPlan`].
+    pub const fn plan(&self) -> &fornax_colour::ConversionPlan { &self.plan }
+
+    /// Formats the underlying conversion route in `format`.
+    pub fn format_route(&self, format: fornax_colour::RouteFormat) -> String {
+        self.plan.format_route(format)
+    }
+
+    /// Prints the underlying conversion route to stdout in `format`.
+    pub fn print_route(&self, format: fornax_colour::RouteFormat) { self.plan.print_route(format); }
+}
+
+impl IRowOp<f32> for ConvertColour {
+    #[inline]
+    fn apply_row(&self, row: &mut [f32]) { let _ = self.plan.convert_slice_f32(row); }
+}
+
+impl IRowOp<f64> for ConvertColour {
+    #[inline]
+    fn apply_row(&self, row: &mut [f64]) { let _ = self.plan.convert_slice_f64(row); }
+}
+
+impl<M> IOperator<Frame<RgbImage<f32>, M>> for ConvertColour {
+    type Output = Frame<RgbImage<f32>, M>;
+    type Error = Error;
+
+    fn apply(&self, mut frame: Frame<RgbImage<f32>, M>) -> Result<Self::Output, Self::Error> {
+        self.plan.convert_rgb_image_f32(&mut frame.data);
+        Ok(frame)
+    }
+}
+
+impl<M> IOperator<Frame<RgbImage<f64>, M>> for ConvertColour {
+    type Output = Frame<RgbImage<f64>, M>;
+    type Error = Error;
+
+    fn apply(&self, mut frame: Frame<RgbImage<f64>, M>) -> Result<Self::Output, Self::Error> {
+        self.plan.convert_rgb_image_f64(&mut frame.data);
+        Ok(frame)
+    }
+}
+
 /// Quantizes a floating-point [`RgbImage`] into 8-bit (`u8`) or 16-bit
 /// (`u16`) unsigned integer samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,7 +311,7 @@ mod raw_ops {
     use fornax_raw::{CroppedMosaic, NormalizedMosaic, ProcessMetadata, RawFloat, RawMosaic};
     use rayon::prelude::*;
 
-    use super::{EncodeOetf, IRowOp, IdentityRowOp, MapRows, Quantize, RowOpChain};
+    use super::{ConvertColour, EncodeOetf, IRowOp, IdentityRowOp, MapRows, Quantize, RowOpChain};
     use crate::Error;
     use crate::frame::Frame;
     use crate::operator::IOperator;
@@ -655,6 +731,33 @@ mod raw_ops {
                     post: RowOpChain {
                         first: pending.post,
                         second: *self,
+                    },
+                },
+                meta,
+            ))
+        }
+    }
+
+    impl<'a, T: RawFloat, Post> IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>>
+        for ConvertColour
+    {
+        type Output = Frame<PendingRgb<'a, T, RowOpChain<Post, ConvertColour>>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            Ok(Frame::new(
+                PendingRgb {
+                    backing: pending.backing,
+                    demosaic: pending.demosaic,
+                    white_balance: pending.white_balance,
+                    output_color: pending.output_color,
+                    post: RowOpChain {
+                        first: pending.post,
+                        second: self.clone(),
                     },
                 },
                 meta,

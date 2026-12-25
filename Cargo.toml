@@ -11,6 +11,7 @@ edition = "2024"
 fornax = { path = "./crates/fornax" }
 fornax-bmff = { path = "./crates/fornax-bmff" }
 fornax-codec = { path = "./crates/fornax-codec" }
+fornax-colour = { path = "./crates/fornax-colour" }
 fornax-core = { path = "./crates/fornax-core" }
 fornax-devtool = { path = "./crates/fornax-devtool" }
 fornax-io = { path = "./crates/fornax-io" }

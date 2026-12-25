@@ -27,6 +27,8 @@ Fornax uses built-in or custom decoders and post-processors to produce `ImageBuf
 - **fornax-bmff**: Bounded generic ISO-BMFF box and sample-table parsing.
 - **fornax-codec**: Format-neutral request, sample-buffer, predictor, Huffman,
   and generic codec interfaces.
+- **fornax-colour**: Colourimetry primitives, automatic colour-conversion graph
+  with 3x3 matrix fusion, and Mermaid/Unicode/DOT route printing.
 - **fornax-tiff**: Generic TIFF parsing, raster planning, and writing.
 - **fornax-raw**: Shared RAW contracts, native DNG and vendor decoding,
   black/white normalization, demosaic algorithms, color processing, and DNG

@@ -1,0 +1,22 @@
+[package]
+name = "fornax-colour"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["image", "parallel"]
+image = ["dep:fornax-core", "dep:image"]
+parallel = ["dep:rayon"]
+serde = ["dep:serde"]
+
+[dependencies]
+fornax-core = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+mischief-api.workspace = true
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+mischief.workspace = true
+rstest.workspace = true
+serde_json.workspace = true
