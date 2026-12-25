@@ -857,9 +857,7 @@ dependencies = [
  "mischief",
  "mischief-api",
  "rayon",
- "rstest",
  "serde",
- "serde_json",
 ]
 
 [[package]]

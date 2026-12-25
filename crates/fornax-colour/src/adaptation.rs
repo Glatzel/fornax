@@ -4,7 +4,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::ColourError;
-use crate::math::{IDENTITY_MAT3, Mat3, Vec3, mat3_diag, mat3_inv, mat3_mul, mat3_mul_vec3};
+use crate::math::{Mat3, Vec3, identity_mat3, mat3_diag, mat3_inv, mat3_mul, mat3_mul_vec3};
+use crate::scalar::ColourFloat;
 
 /// Chromatic adaptation transform method used to adapt CIE XYZ tristimulus
 /// values between illuminant whitepoints.
@@ -69,7 +70,8 @@ impl ChromaticAdaptationTransform {
         }
     }
 
-    /// Returns the 3x3 XYZ-to-cone-response matrix `M_A` for this transform.
+    /// Returns the 3x3 XYZ-to-cone-response matrix `M_A` for this transform in
+    /// scalar precision `T`.
     ///
     /// # References
     ///
@@ -83,38 +85,51 @@ impl ChromaticAdaptationTransform {
     /// use fornax_colour::{ChromaticAdaptationTransform, IDENTITY_MAT3};
     ///
     /// assert_eq!(
-    ///     ChromaticAdaptationTransform::XyzScaling.matrix(),
+    ///     ChromaticAdaptationTransform::XyzScaling.matrix::<f64>(),
     ///     IDENTITY_MAT3
     /// );
     /// ```
-    pub const fn matrix(self) -> Mat3 {
+    pub fn matrix<T: ColourFloat>(self) -> Mat3<T> {
+        let r = |num: i128, den: i128| T::from_ratio(num, den);
         match self {
             Self::Bradford => [
-                [0.8951, 0.2664, -0.1614],
-                [-0.7502, 1.7135, 0.0367],
-                [0.0389, -0.0685, 1.0296],
+                [r(8951, 10_000), r(2664, 10_000), r(-1614, 10_000)],
+                [r(-7502, 10_000), r(17_135, 10_000), r(367, 10_000)],
+                [r(389, 10_000), r(-685, 10_000), r(10_296, 10_000)],
             ],
             Self::Cat02 => [
-                [0.7328, 0.4296, -0.1624],
-                [-0.7036, 1.6975, 0.0061],
-                [0.0030, 0.0136, 0.9834],
+                [r(7328, 10_000), r(4296, 10_000), r(-1624, 10_000)],
+                [r(-7036, 10_000), r(16_975, 10_000), r(61, 10_000)],
+                [r(30, 10_000), r(136, 10_000), r(9834, 10_000)],
             ],
             Self::Cat16 => [
-                [0.401288, 0.650173, -0.051461],
-                [-0.250268, 1.204414, 0.045854],
-                [-0.002079, 0.048952, 0.953127],
+                [
+                    r(401_288, 1_000_000),
+                    r(650_173, 1_000_000),
+                    r(-51_461, 1_000_000),
+                ],
+                [
+                    r(-250_268, 1_000_000),
+                    r(1_204_414, 1_000_000),
+                    r(45_854, 1_000_000),
+                ],
+                [
+                    r(-2_079, 1_000_000),
+                    r(48_952, 1_000_000),
+                    r(953_127, 1_000_000),
+                ],
             ],
             Self::VonKries => [
-                [0.40024, 0.70760, -0.08081],
-                [-0.22630, 1.16532, 0.04570],
-                [0.00000, 0.00000, 0.91822],
+                [r(40_024, 100_000), r(70_760, 100_000), r(-8_081, 100_000)],
+                [r(-22_630, 100_000), r(116_532, 100_000), r(4_570, 100_000)],
+                [T::ZERO, T::ZERO, r(91_822, 100_000)],
             ],
             Self::Sharp => [
-                [1.2694, -0.0988, -0.1706],
-                [-0.8364, 1.8006, 0.0357],
-                [0.0297, -0.0315, 1.0018],
+                [r(12_694, 10_000), r(-988, 10_000), r(-1706, 10_000)],
+                [r(-8364, 10_000), r(18_006, 10_000), r(357, 10_000)],
+                [r(297, 10_000), r(-315, 10_000), r(10_018, 10_000)],
             ],
-            Self::XyzScaling => IDENTITY_MAT3,
+            Self::XyzScaling => identity_mat3(),
         }
     }
 }
@@ -173,29 +188,31 @@ impl FromStr for ChromaticAdaptationTransform {
 ///     ChromaticAdaptationTransform, Illuminant, mat3_mul_vec3, matrix_chromatic_adaptation,
 /// };
 ///
-/// let d65 = Illuminant::D65.xyz();
-/// let d50 = Illuminant::D50.xyz();
+/// let d65 = Illuminant::<f64>::D65.xyz();
+/// let d50 = Illuminant::<f64>::D50.xyz();
 /// let m = matrix_chromatic_adaptation(d65, d50, ChromaticAdaptationTransform::Bradford)?;
 /// let adapted = mat3_mul_vec3(&m, d65);
 /// assert!((adapted[0] - d50[0]).abs() < 1e-12);
 /// assert!((adapted[2] - d50[2]).abs() < 1e-12);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-pub fn matrix_chromatic_adaptation(
-    src_white_xyz: Vec3,
-    dst_white_xyz: Vec3,
+pub fn matrix_chromatic_adaptation<T: ColourFloat>(
+    src_white_xyz: Vec3<T>,
+    dst_white_xyz: Vec3<T>,
     cat: ChromaticAdaptationTransform,
-) -> Result<Mat3, ColourError> {
+) -> Result<Mat3<T>, ColourError> {
     if src_white_xyz == dst_white_xyz {
-        return Ok(IDENTITY_MAT3);
+        return Ok(identity_mat3());
     }
 
-    let m_a = cat.matrix();
+    let m_a = cat.matrix::<T>();
     let m_a_inv = mat3_inv(&m_a)?;
     let src_cone = mat3_mul_vec3(&m_a, src_white_xyz);
     let dst_cone = mat3_mul_vec3(&m_a, dst_white_xyz);
 
-    if src_cone.iter().any(|v| !v.is_finite() || v.abs() < 1e-12)
+    if src_cone
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() < T::EPSILON_DET)
         || dst_cone.iter().any(|v| !v.is_finite())
     {
         return Err(ColourError::SingularMatrix(
@@ -235,18 +252,18 @@ pub fn matrix_chromatic_adaptation(
 /// ```
 /// use fornax_colour::{ChromaticAdaptationTransform, Illuminant, chromatic_adaptation};
 ///
-/// let d65 = Illuminant::D65.xyz();
-/// let d50 = Illuminant::D50.xyz();
+/// let d65 = Illuminant::<f64>::D65.xyz();
+/// let d50 = Illuminant::<f64>::D50.xyz();
 /// let adapted = chromatic_adaptation(d65, d65, d50, ChromaticAdaptationTransform::Cat16)?;
 /// assert!((adapted[0] - d50[0]).abs() < 1e-12);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-pub fn chromatic_adaptation(
-    xyz: Vec3,
-    src_white_xyz: Vec3,
-    dst_white_xyz: Vec3,
+pub fn chromatic_adaptation<T: ColourFloat>(
+    xyz: Vec3<T>,
+    src_white_xyz: Vec3<T>,
+    dst_white_xyz: Vec3<T>,
     cat: ChromaticAdaptationTransform,
-) -> Result<Vec3, ColourError> {
+) -> Result<Vec3<T>, ColourError> {
     let mat = matrix_chromatic_adaptation(src_white_xyz, dst_white_xyz, cat)?;
     Ok(mat3_mul_vec3(&mat, xyz))
 }

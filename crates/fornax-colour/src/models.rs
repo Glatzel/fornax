@@ -5,22 +5,56 @@ use crate::adaptation::ChromaticAdaptationTransform;
 use crate::error::ColourError;
 use crate::illuminant::Chromaticity;
 use crate::math::{Mat3, Vec3, mat3_inv, mat3_mul_vec3, spow};
+use crate::scalar::ColourFloat;
 
-const CIE_E: f64 = 216.0 / 24389.0;
-const CIE_K: f64 = 24389.0 / 27.0;
+#[inline]
+fn cie_e<T: ColourFloat>() -> T { T::from_ratio(216, 24_389) }
+
+#[inline]
+fn cie_k<T: ColourFloat>() -> T { T::from_ratio(24_389, 27) }
 
 // Björn Ottosson / colour-science Oklab matrices (D65-referenced).
-const OKLAB_M1: Mat3 = [
-    [0.818_933_010_1, 0.361_866_742_4, -0.128_859_713_7],
-    [0.032_984_543_6, 0.929_311_871_5, 0.036_145_638_7],
-    [0.048_200_301_8, 0.264_366_269_1, 0.633_851_707_0],
-];
+fn oklab_m1<T: ColourFloat>() -> Mat3<T> {
+    let r = |num: i128, den: i128| T::from_ratio(num, den);
+    [
+        [
+            r(8_189_330_101, 10_000_000_000),
+            r(3_618_667_424, 10_000_000_000),
+            r(-1_288_597_137, 10_000_000_000),
+        ],
+        [
+            r(329_845_436, 10_000_000_000),
+            r(9_293_118_715, 10_000_000_000),
+            r(361_456_387, 10_000_000_000),
+        ],
+        [
+            r(482_003_018, 10_000_000_000),
+            r(2_643_662_691, 10_000_000_000),
+            r(6_338_517_070, 10_000_000_000),
+        ],
+    ]
+}
 
-const OKLAB_M2: Mat3 = [
-    [0.210_454_255_3, 0.793_617_785_0, -0.004_072_046_8],
-    [1.977_998_495_1, -2.428_592_205_0, 0.450_593_709_9],
-    [0.025_904_037_1, 0.782_771_766_2, -0.808_675_766_0],
-];
+fn oklab_m2<T: ColourFloat>() -> Mat3<T> {
+    let r = |num: i128, den: i128| T::from_ratio(num, den);
+    [
+        [
+            r(2_104_542_553, 10_000_000_000),
+            r(7_936_177_850, 10_000_000_000),
+            r(-40_720_468, 10_000_000_000),
+        ],
+        [
+            r(19_779_984_951, 10_000_000_000),
+            r(-24_285_922_050, 10_000_000_000),
+            r(4_505_937_099, 10_000_000_000),
+        ],
+        [
+            r(259_040_371, 10_000_000_000),
+            r(7_827_717_662, 10_000_000_000),
+            r(-8_086_757_660, 10_000_000_000),
+        ],
+    ]
+}
 
 /// Converts CIE XYZ tristimulus values to CIE xyY (`[x, y, Y]`).
 ///
@@ -38,15 +72,16 @@ const OKLAB_M2: Mat3 = [
 /// ```
 /// use fornax_colour::{Illuminant, xyz_to_xyy};
 ///
-/// let xyy = xyz_to_xyy(Illuminant::D65.xyz(), Illuminant::D65.xy());
+/// let d65 = Illuminant::<f64>::D65;
+/// let xyy = xyz_to_xyy(d65.xyz(), d65.xy());
 /// assert!((xyy[0] - 0.3127).abs() < 1e-12);
 /// assert!((xyy[1] - 0.3290).abs() < 1e-12);
 /// assert!((xyy[2] - 1.0).abs() < 1e-12);
 /// ```
-pub fn xyz_to_xyy(xyz: Vec3, whitepoint: Chromaticity) -> Vec3 {
+pub fn xyz_to_xyy<T: ColourFloat>(xyz: Vec3<T>, whitepoint: Chromaticity<T>) -> Vec3<T> {
     let sum = xyz[0] + xyz[1] + xyz[2];
-    if sum.abs() < 1e-15 {
-        [whitepoint.x, whitepoint.y, 0.0]
+    if sum.abs() < T::EPSILON_ZERO {
+        [whitepoint.x, whitepoint.y, T::ZERO]
     } else {
         [xyz[0] / sum, xyz[1] / sum, xyz[1]]
     }
@@ -60,24 +95,25 @@ pub fn xyz_to_xyy(xyz: Vec3, whitepoint: Chromaticity) -> Vec3 {
 ///
 /// # Returns
 ///
-/// CIE XYZ tristimulus values (returns `[0.0, 0.0, 0.0]` when `y <= 0`).
+/// CIE XYZ tristimulus values (returns `[0, 0, 0]` when `y <= 0`).
 ///
 /// # Examples
 ///
 /// ```
 /// use fornax_colour::{Illuminant, xyy_to_xyz, xyz_to_xyy};
 ///
-/// let xyz = Illuminant::D65.xyz();
-/// let back = xyy_to_xyz(xyz_to_xyy(xyz, Illuminant::D65.xy()));
+/// let d65 = Illuminant::<f64>::D65;
+/// let xyz = d65.xyz();
+/// let back = xyy_to_xyz(xyz_to_xyy(xyz, d65.xy()));
 /// assert!((back[0] - xyz[0]).abs() < 1e-12);
 /// assert!((back[2] - xyz[2]).abs() < 1e-12);
 /// ```
-pub fn xyy_to_xyz(xyy: Vec3) -> Vec3 {
+pub fn xyy_to_xyz<T: ColourFloat>(xyy: Vec3<T>) -> Vec3<T> {
     let [x, y, cap_y] = xyy;
-    if y.abs() < 1e-15 {
-        [0.0, 0.0, 0.0]
+    if y.abs() < T::EPSILON_ZERO {
+        [T::ZERO, T::ZERO, T::ZERO]
     } else {
-        [x * cap_y / y, cap_y, (1.0 - x - y) * cap_y / y]
+        [x * cap_y / y, cap_y, (T::ONE - x - y) * cap_y / y]
     }
 }
 
@@ -96,18 +132,18 @@ pub fn xyy_to_xyz(xyy: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{ucs_to_xyz, xyz_to_ucs};
 ///
-/// let ucs = xyz_to_ucs([0.3, 0.4, 0.5]);
+/// let ucs = xyz_to_ucs([0.3_f64, 0.4, 0.5]);
 /// let back = ucs_to_xyz(ucs);
 /// assert!((back[0] - 0.3).abs() < 1e-12);
 /// assert!((back[1] - 0.4).abs() < 1e-12);
 /// assert!((back[2] - 0.5).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn xyz_to_ucs(xyz: Vec3) -> Vec3 {
+pub fn xyz_to_ucs<T: ColourFloat>(xyz: Vec3<T>) -> Vec3<T> {
     [
-        (2.0 / 3.0) * xyz[0],
+        T::from_ratio(2, 3) * xyz[0],
         xyz[1],
-        0.5 * (-xyz[0] + 3.0 * xyz[1] + xyz[2]),
+        T::from_ratio(1, 2) * (-xyz[0] + T::from_i32(3) * xyz[1] + xyz[2]),
     ]
 }
 
@@ -126,15 +162,16 @@ pub fn xyz_to_ucs(xyz: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{ucs_to_xyz, xyz_to_ucs};
 ///
-/// let back = ucs_to_xyz(xyz_to_ucs([0.2, 0.5, 0.8]));
+/// let back = ucs_to_xyz(xyz_to_ucs([0.2_f64, 0.5, 0.8]));
 /// assert!((back[2] - 0.8).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn ucs_to_xyz(ucs: Vec3) -> Vec3 {
+pub fn ucs_to_xyz<T: ColourFloat>(ucs: Vec3<T>) -> Vec3<T> {
+    let k = T::from_ratio(3, 2);
     [
-        1.5 * ucs[0],
+        k * ucs[0],
         ucs[1],
-        1.5 * ucs[0] - 3.0 * ucs[1] + 2.0 * ucs[2],
+        k * ucs[0] - T::from_i32(3) * ucs[1] + T::from_i32(2) * ucs[2],
     ]
 }
 
@@ -154,23 +191,32 @@ pub fn ucs_to_xyz(ucs: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{Illuminant, xyz_to_lab};
 ///
-/// let lab = xyz_to_lab(Illuminant::D65.xyz(), Illuminant::D65.xyz());
+/// let wp = Illuminant::<f64>::D65.xyz();
+/// let lab = xyz_to_lab(wp, wp);
 /// assert!((lab[0] - 100.0).abs() < 1e-12);
 /// assert!(lab[1].abs() < 1e-12);
 /// assert!(lab[2].abs() < 1e-12);
 /// ```
-pub fn xyz_to_lab(xyz: Vec3, whitepoint: Vec3) -> Vec3 {
-    let f = |t: f64| -> f64 {
-        if t > CIE_E {
+pub fn xyz_to_lab<T: ColourFloat>(xyz: Vec3<T>, whitepoint: Vec3<T>) -> Vec3<T> {
+    let e = cie_e::<T>();
+    let k = cie_k::<T>();
+    let c16 = T::from_i32(16);
+    let c116 = T::from_i32(116);
+    let f = |t: T| -> T {
+        if t > e {
             t.cbrt()
         } else {
-            (CIE_K * t + 16.0) / 116.0
+            (k * t + c16) / c116
         }
     };
     let fx = f(xyz[0] / whitepoint[0]);
     let fy = f(xyz[1] / whitepoint[1]);
     let fz = f(xyz[2] / whitepoint[2]);
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    [
+        c116 * fy - c16,
+        T::from_i32(500) * (fx - fy),
+        T::from_i32(200) * (fy - fz),
+    ]
 }
 
 /// Converts CIE L*a*b* to CIE XYZ relative to `whitepoint`.
@@ -189,32 +235,28 @@ pub fn xyz_to_lab(xyz: Vec3, whitepoint: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{Illuminant, lab_to_xyz, xyz_to_lab};
 ///
-/// let wp = Illuminant::D65.xyz();
+/// let wp = Illuminant::<f64>::D65.xyz();
 /// let xyz = [0.4124, 0.2126, 0.0193];
 /// let back = lab_to_xyz(xyz_to_lab(xyz, wp), wp);
 /// assert!((back[0] - xyz[0]).abs() < 1e-12);
 /// assert!((back[1] - xyz[1]).abs() < 1e-12);
 /// assert!((back[2] - xyz[2]).abs() < 1e-12);
 /// ```
-pub fn lab_to_xyz(lab: Vec3, whitepoint: Vec3) -> Vec3 {
+pub fn lab_to_xyz<T: ColourFloat>(lab: Vec3<T>, whitepoint: Vec3<T>) -> Vec3<T> {
+    let e = cie_e::<T>();
+    let k = cie_k::<T>();
+    let c16 = T::from_i32(16);
+    let c116 = T::from_i32(116);
     let [l, a, b] = lab;
-    let fy = (l + 16.0) / 116.0;
-    let fx = a / 500.0 + fy;
-    let fz = fy - b / 200.0;
+    let fy = (l + c16) / c116;
+    let fx = a / T::from_i32(500) + fy;
+    let fz = fy - b / T::from_i32(200);
 
-    let inv_f = |f: f64| -> f64 {
+    let inv_f = |f: T| -> T {
         let f3 = f * f * f;
-        if f3 > CIE_E {
-            f3
-        } else {
-            (116.0 * f - 16.0) / CIE_K
-        }
+        if f3 > e { f3 } else { (c116 * f - c16) / k }
     };
-    let yr = if l > CIE_K * CIE_E {
-        fy * fy * fy
-    } else {
-        l / CIE_K
-    };
+    let yr = if l > k * e { fy * fy * fy } else { l / k };
 
     [
         inv_f(fx) * whitepoint[0],
@@ -231,15 +273,15 @@ pub fn lab_to_xyz(lab: Vec3, whitepoint: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::lab_to_lchab;
 ///
-/// let lch = lab_to_lchab([50.0, 0.0, 10.0]);
+/// let lch = lab_to_lchab([50.0_f64, 0.0, 10.0]);
 /// assert!((lch[1] - 10.0).abs() < 1e-12);
 /// assert!((lch[2] - 90.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn lab_to_lchab(lab: Vec3) -> Vec3 {
+pub fn lab_to_lchab<T: ColourFloat>(lab: Vec3<T>) -> Vec3<T> {
     let [l, a, b] = lab;
     let c = a.hypot(b);
-    let h = b.atan2(a).to_degrees().rem_euclid(360.0);
+    let h = b.atan2(a).to_degrees().rem_euclid(T::from_i32(360));
     [l, c, h]
 }
 
@@ -251,12 +293,12 @@ pub fn lab_to_lchab(lab: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::lchab_to_lab;
 ///
-/// let lab = lchab_to_lab([50.0, 10.0, 90.0]);
+/// let lab = lchab_to_lab([50.0_f64, 10.0, 90.0]);
 /// assert!(lab[1].abs() < 1e-12);
 /// assert!((lab[2] - 10.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn lchab_to_lab(lch: Vec3) -> Vec3 {
+pub fn lchab_to_lab<T: ColourFloat>(lch: Vec3<T>) -> Vec3<T> {
     let [l, c, h] = lch;
     let rad = h.to_radians();
     [l, c * rad.cos(), c * rad.sin()]
@@ -278,21 +320,23 @@ pub fn lchab_to_lab(lch: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{Illuminant, xyz_to_luv};
 ///
-/// let luv = xyz_to_luv(Illuminant::D65.xyz(), Illuminant::D65.xyz());
+/// let wp = Illuminant::<f64>::D65.xyz();
+/// let luv = xyz_to_luv(wp, wp);
 /// assert!((luv[0] - 100.0).abs() < 1e-12);
 /// assert!(luv[1].abs() < 1e-12);
 /// ```
-pub fn xyz_to_luv(xyz: Vec3, whitepoint: Vec3) -> Vec3 {
+pub fn xyz_to_luv<T: ColourFloat>(xyz: Vec3<T>, whitepoint: Vec3<T>) -> Vec3<T> {
     let yr = xyz[1] / whitepoint[1];
-    let l = if yr > CIE_E {
-        116.0 * yr.cbrt() - 16.0
+    let l = if yr > cie_e::<T>() {
+        T::from_i32(116) * yr.cbrt() - T::from_i32(16)
     } else {
-        CIE_K * yr
+        cie_k::<T>() * yr
     };
 
     let (u_p, v_p) = uv_prime(xyz);
     let (un_p, vn_p) = uv_prime(whitepoint);
-    [l, 13.0 * l * (u_p - un_p), 13.0 * l * (v_p - vn_p)]
+    let c13 = T::from_i32(13);
+    [l, c13 * l * (u_p - un_p), c13 * l * (v_p - vn_p)]
 }
 
 /// Converts CIE L*u*v* to CIE XYZ relative to `whitepoint`.
@@ -311,41 +355,45 @@ pub fn xyz_to_luv(xyz: Vec3, whitepoint: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{Illuminant, luv_to_xyz, xyz_to_luv};
 ///
-/// let wp = Illuminant::D65.xyz();
+/// let wp = Illuminant::<f64>::D65.xyz();
 /// let xyz = [0.3, 0.4, 0.5];
 /// let back = luv_to_xyz(xyz_to_luv(xyz, wp), wp);
 /// assert!((back[0] - xyz[0]).abs() < 1e-12);
 /// assert!((back[1] - xyz[1]).abs() < 1e-12);
 /// assert!((back[2] - xyz[2]).abs() < 1e-12);
 /// ```
-pub fn luv_to_xyz(luv: Vec3, whitepoint: Vec3) -> Vec3 {
+pub fn luv_to_xyz<T: ColourFloat>(luv: Vec3<T>, whitepoint: Vec3<T>) -> Vec3<T> {
     let [l, u, v] = luv;
-    if l.abs() < 1e-15 {
-        return [0.0, 0.0, 0.0];
+    if l.abs() < T::EPSILON_ZERO {
+        return [T::ZERO, T::ZERO, T::ZERO];
     }
-    let y = if l > CIE_K * CIE_E {
-        ((l + 16.0) / 116.0).powi(3) * whitepoint[1]
+    let e = cie_e::<T>();
+    let k = cie_k::<T>();
+    let y = if l > k * e {
+        ((l + T::from_i32(16)) / T::from_i32(116)).powi(3) * whitepoint[1]
     } else {
-        (l / CIE_K) * whitepoint[1]
+        (l / k) * whitepoint[1]
     };
     let (un_p, vn_p) = uv_prime(whitepoint);
-    let u_p = u / (13.0 * l) + un_p;
-    let v_p = v / (13.0 * l) + vn_p;
-    if v_p.abs() < 1e-15 {
-        return [0.0, 0.0, 0.0];
+    let c13 = T::from_i32(13);
+    let u_p = u / (c13 * l) + un_p;
+    let v_p = v / (c13 * l) + vn_p;
+    if v_p.abs() < T::EPSILON_ZERO {
+        return [T::ZERO, T::ZERO, T::ZERO];
     }
-    let x = y * (9.0 * u_p) / (4.0 * v_p);
-    let z = y * (12.0 - 3.0 * u_p - 20.0 * v_p) / (4.0 * v_p);
+    let four_vp = T::from_i32(4) * v_p;
+    let x = y * (T::from_i32(9) * u_p) / four_vp;
+    let z = y * (T::from_i32(12) - T::from_i32(3) * u_p - T::from_i32(20) * v_p) / four_vp;
     [x, y, z]
 }
 
 #[inline]
-fn uv_prime(xyz: Vec3) -> (f64, f64) {
-    let den = xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2];
-    if den.abs() < 1e-15 {
-        (0.0, 0.0)
+fn uv_prime<T: ColourFloat>(xyz: Vec3<T>) -> (T, T) {
+    let den = xyz[0] + T::from_i32(15) * xyz[1] + T::from_i32(3) * xyz[2];
+    if den.abs() < T::EPSILON_ZERO {
+        (T::ZERO, T::ZERO)
     } else {
-        (4.0 * xyz[0] / den, 9.0 * xyz[1] / den)
+        (T::from_i32(4) * xyz[0] / den, T::from_i32(9) * xyz[1] / den)
     }
 }
 
@@ -357,11 +405,11 @@ fn uv_prime(xyz: Vec3) -> (f64, f64) {
 /// ```
 /// use fornax_colour::luv_to_lchuv;
 ///
-/// let lch = luv_to_lchuv([50.0, 3.0, 4.0]);
+/// let lch = luv_to_lchuv([50.0_f64, 3.0, 4.0]);
 /// assert!((lch[1] - 5.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn luv_to_lchuv(luv: Vec3) -> Vec3 { lab_to_lchab(luv) }
+pub fn luv_to_lchuv<T: ColourFloat>(luv: Vec3<T>) -> Vec3<T> { lab_to_lchab(luv) }
 
 /// Converts cylindrical CIE L*C*h(uv) (hue in degrees) to CIE L*u*v*.
 ///
@@ -370,13 +418,13 @@ pub fn luv_to_lchuv(luv: Vec3) -> Vec3 { lab_to_lchab(luv) }
 /// ```
 /// use fornax_colour::{lchuv_to_luv, luv_to_lchuv};
 ///
-/// let luv = [50.0, 3.0, 4.0];
+/// let luv = [50.0_f64, 3.0, 4.0];
 /// let back = lchuv_to_luv(luv_to_lchuv(luv));
 /// assert!((back[1] - 3.0).abs() < 1e-12);
 /// assert!((back[2] - 4.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn lchuv_to_luv(lch: Vec3) -> Vec3 { lchab_to_lab(lch) }
+pub fn lchuv_to_luv<T: ColourFloat>(lch: Vec3<T>) -> Vec3<T> { lchab_to_lab(lch) }
 
 /// Converts D65-adapted CIE XYZ to Oklab (`[L, a, b]`).
 ///
@@ -399,16 +447,16 @@ pub fn lchuv_to_luv(lch: Vec3) -> Vec3 { lchab_to_lab(lch) }
 /// ```
 /// use fornax_colour::{RgbSpace, rgb_to_xyz, xyz_to_oklab};
 ///
-/// let xyz = rgb_to_xyz([1.0, 0.0, 0.0], RgbSpace::Srgb, true);
+/// let xyz = rgb_to_xyz([1.0_f64, 0.0, 0.0], RgbSpace::Srgb, true);
 /// let oklab = xyz_to_oklab(xyz);
 /// assert!((oklab[0] - 0.627955).abs() < 1e-4);
 /// assert!((oklab[1] - 0.224863).abs() < 1e-4);
 /// assert!((oklab[2] - 0.125846).abs() < 1e-4);
 /// ```
-pub fn xyz_to_oklab(xyz_d65: Vec3) -> Vec3 {
-    let lms = mat3_mul_vec3(&OKLAB_M1, xyz_d65);
+pub fn xyz_to_oklab<T: ColourFloat>(xyz_d65: Vec3<T>) -> Vec3<T> {
+    let lms = mat3_mul_vec3(&oklab_m1::<T>(), xyz_d65);
     let lms_cbrt = [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()];
-    mat3_mul_vec3(&OKLAB_M2, lms_cbrt)
+    mat3_mul_vec3(&oklab_m2::<T>(), lms_cbrt)
 }
 
 /// Converts Oklab (`[L, a, b]`) to D65-adapted CIE XYZ.
@@ -426,15 +474,15 @@ pub fn xyz_to_oklab(xyz_d65: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{Illuminant, oklab_to_xyz, xyz_to_oklab};
 ///
-/// let xyz = Illuminant::D65.xyz();
+/// let xyz = Illuminant::<f64>::D65.xyz();
 /// let back = oklab_to_xyz(xyz_to_oklab(xyz));
 /// assert!((back[0] - xyz[0]).abs() < 1e-6);
 /// assert!((back[1] - xyz[1]).abs() < 1e-6);
 /// assert!((back[2] - xyz[2]).abs() < 1e-6);
 /// ```
-pub fn oklab_to_xyz(oklab: Vec3) -> Vec3 {
-    let m2_inv = mat3_inv(&OKLAB_M2).expect("OKLAB_M2 is invertible");
-    let m1_inv = mat3_inv(&OKLAB_M1).expect("OKLAB_M1 is invertible");
+pub fn oklab_to_xyz<T: ColourFloat>(oklab: Vec3<T>) -> Vec3<T> {
+    let m2_inv = mat3_inv(&oklab_m2::<T>()).expect("OKLAB_M2 is invertible");
+    let m1_inv = mat3_inv(&oklab_m1::<T>()).expect("OKLAB_M1 is invertible");
     let lms_cbrt = mat3_mul_vec3(&m2_inv, oklab);
     let lms = [
         lms_cbrt[0] * lms_cbrt[0] * lms_cbrt[0],
@@ -452,12 +500,12 @@ pub fn oklab_to_xyz(oklab: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::oklab_to_oklch;
 ///
-/// let oklch = oklab_to_oklch([0.7, 0.0, 0.1]);
+/// let oklch = oklab_to_oklch([0.7_f64, 0.0, 0.1]);
 /// assert!((oklch[1] - 0.1).abs() < 1e-12);
 /// assert!((oklch[2] - 90.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn oklab_to_oklch(oklab: Vec3) -> Vec3 { lab_to_lchab(oklab) }
+pub fn oklab_to_oklch<T: ColourFloat>(oklab: Vec3<T>) -> Vec3<T> { lab_to_lchab(oklab) }
 
 /// Converts cylindrical Oklch `[L, C, h]` (hue in degrees) to Oklab `[L, a,
 /// b]`.
@@ -467,13 +515,13 @@ pub fn oklab_to_oklch(oklab: Vec3) -> Vec3 { lab_to_lchab(oklab) }
 /// ```
 /// use fornax_colour::{oklab_to_oklch, oklch_to_oklab};
 ///
-/// let oklab = [0.6, 0.12, -0.05];
+/// let oklab = [0.6_f64, 0.12, -0.05];
 /// let back = oklch_to_oklab(oklab_to_oklch(oklab));
 /// assert!((back[1] - 0.12).abs() < 1e-12);
 /// assert!((back[2] + 0.05).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn oklch_to_oklab(oklch: Vec3) -> Vec3 { lchab_to_lab(oklch) }
+pub fn oklch_to_oklab<T: ColourFloat>(oklch: Vec3<T>) -> Vec3<T> { lchab_to_lab(oklch) }
 
 /// Converts CIE XYZ to cone responses (`[L, M, S]`) using `cat`.
 ///
@@ -482,15 +530,15 @@ pub fn oklch_to_oklab(oklch: Vec3) -> Vec3 { lchab_to_lab(oklch) }
 /// ```
 /// use fornax_colour::{ChromaticAdaptationTransform, lms_to_xyz, xyz_to_lms};
 ///
-/// let xyz = [0.3, 0.4, 0.5];
+/// let xyz = [0.3_f64, 0.4, 0.5];
 /// let lms = xyz_to_lms(xyz, ChromaticAdaptationTransform::Bradford);
 /// let back = lms_to_xyz(lms, ChromaticAdaptationTransform::Bradford)?;
 /// assert!((back[0] - xyz[0]).abs() < 1e-12);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
 #[inline]
-pub fn xyz_to_lms(xyz: Vec3, cat: ChromaticAdaptationTransform) -> Vec3 {
-    mat3_mul_vec3(&cat.matrix(), xyz)
+pub fn xyz_to_lms<T: ColourFloat>(xyz: Vec3<T>, cat: ChromaticAdaptationTransform) -> Vec3<T> {
+    mat3_mul_vec3(&cat.matrix::<T>(), xyz)
 }
 
 /// Converts cone responses (`[L, M, S]`) back to CIE XYZ using `cat`.
@@ -505,7 +553,7 @@ pub fn xyz_to_lms(xyz: Vec3, cat: ChromaticAdaptationTransform) -> Vec3 {
 /// ```
 /// use fornax_colour::{ChromaticAdaptationTransform, lms_to_xyz, xyz_to_lms};
 ///
-/// let xyz = [0.2, 0.5, 0.1];
+/// let xyz = [0.2_f64, 0.5, 0.1];
 /// let back = lms_to_xyz(
 ///     xyz_to_lms(xyz, ChromaticAdaptationTransform::Cat16),
 ///     ChromaticAdaptationTransform::Cat16,
@@ -513,8 +561,11 @@ pub fn xyz_to_lms(xyz: Vec3, cat: ChromaticAdaptationTransform) -> Vec3 {
 /// assert!((back[1] - xyz[1]).abs() < 1e-12);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-pub fn lms_to_xyz(lms: Vec3, cat: ChromaticAdaptationTransform) -> Result<Vec3, ColourError> {
-    let inv = mat3_inv(&cat.matrix())?;
+pub fn lms_to_xyz<T: ColourFloat>(
+    lms: Vec3<T>,
+    cat: ChromaticAdaptationTransform,
+) -> Result<Vec3<T>, ColourError> {
+    let inv = mat3_inv(&cat.matrix::<T>())?;
     Ok(mat3_mul_vec3(&inv, lms))
 }
 
@@ -526,29 +577,34 @@ pub fn lms_to_xyz(lms: Vec3, cat: ChromaticAdaptationTransform) -> Result<Vec3, 
 /// ```
 /// use fornax_colour::{hsv_to_rgb, rgb_to_hsv};
 ///
-/// let hsv = rgb_to_hsv([0.0, 1.0, 0.0]);
+/// let hsv = rgb_to_hsv([0.0_f64, 1.0, 0.0]);
 /// assert!((hsv[0] - 1.0 / 3.0).abs() < 1e-12);
 /// assert!((hsv[1] - 1.0).abs() < 1e-12);
 /// assert!((hsv[2] - 1.0).abs() < 1e-12);
 /// let back = hsv_to_rgb(hsv);
 /// assert!((back[1] - 1.0).abs() < 1e-12);
 /// ```
-pub fn rgb_to_hsv(rgb: Vec3) -> Vec3 {
+pub fn rgb_to_hsv<T: ColourFloat>(rgb: Vec3<T>) -> Vec3<T> {
     let [r, g, b] = rgb;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let delta = max - min;
 
     let v = max;
-    let s = if max.abs() < 1e-15 { 0.0 } else { delta / max };
-    let h = if delta.abs() < 1e-15 {
-        0.0
-    } else if (max - r).abs() < 1e-15 {
-        ((g - b) / delta).rem_euclid(6.0) / 6.0
-    } else if (max - g).abs() < 1e-15 {
-        ((b - r) / delta + 2.0) / 6.0
+    let s = if max.abs() < T::EPSILON_ZERO {
+        T::ZERO
     } else {
-        ((r - g) / delta + 4.0) / 6.0
+        delta / max
+    };
+    let c6 = T::from_i32(6);
+    let h = if delta.abs() < T::EPSILON_ZERO {
+        T::ZERO
+    } else if (max - r).abs() < T::EPSILON_ZERO {
+        ((g - b) / delta).rem_euclid(c6) / c6
+    } else if (max - g).abs() < T::EPSILON_ZERO {
+        ((b - r) / delta + T::from_i32(2)) / c6
+    } else {
+        ((r - g) / delta + T::from_i32(4)) / c6
     };
     [h, s, v]
 }
@@ -560,21 +616,21 @@ pub fn rgb_to_hsv(rgb: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::hsv_to_rgb;
 ///
-/// let rgb = hsv_to_rgb([0.0, 1.0, 1.0]);
+/// let rgb = hsv_to_rgb([0.0_f64, 1.0, 1.0]);
 /// assert!((rgb[0] - 1.0).abs() < 1e-12);
 /// assert!(rgb[1].abs() < 1e-12);
 /// ```
-pub fn hsv_to_rgb(hsv: Vec3) -> Vec3 {
+pub fn hsv_to_rgb<T: ColourFloat>(hsv: Vec3<T>) -> Vec3<T> {
     let [h, s, v] = hsv;
-    if s.abs() < 1e-15 {
+    if s.abs() < T::EPSILON_ZERO {
         return [v, v, v];
     }
-    let h6 = h.rem_euclid(1.0) * 6.0;
-    let sector = h6.floor() as i32;
-    let f = h6 - f64::from(sector);
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - s * f);
-    let t = v * (1.0 - s * (1.0 - f));
+    let h6 = h.rem_euclid(T::ONE) * T::from_i32(6);
+    let sector = h6.to_i32_floor();
+    let f = h6 - T::from_i32(sector);
+    let p = v * (T::ONE - s);
+    let q = v * (T::ONE - s * f);
+    let t = v * (T::ONE - s * (T::ONE - f));
     match sector.rem_euclid(6) {
         0 => [v, t, p],
         1 => [q, v, p],
@@ -593,30 +649,32 @@ pub fn hsv_to_rgb(hsv: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::{hsl_to_rgb, rgb_to_hsl};
 ///
-/// let hsl = rgb_to_hsl([0.2, 0.4, 0.8]);
+/// let hsl = rgb_to_hsl([0.2_f64, 0.4, 0.8]);
 /// let back = hsl_to_rgb(hsl);
 /// assert!((back[0] - 0.2).abs() < 1e-12);
 /// assert!((back[1] - 0.4).abs() < 1e-12);
 /// assert!((back[2] - 0.8).abs() < 1e-12);
 /// ```
-pub fn rgb_to_hsl(rgb: Vec3) -> Vec3 {
+pub fn rgb_to_hsl<T: ColourFloat>(rgb: Vec3<T>) -> Vec3<T> {
     let [r, g, b] = rgb;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let delta = max - min;
-    let l = 0.5 * (max + min);
+    let l = T::from_ratio(1, 2) * (max + min);
 
-    if delta.abs() < 1e-15 {
-        return [0.0, 0.0, l];
+    if delta.abs() < T::EPSILON_ZERO {
+        return [T::ZERO, T::ZERO, l];
     }
 
-    let s = delta / (1.0 - (2.0 * l - 1.0).abs()).max(1e-15);
-    let h = if (max - r).abs() < 1e-15 {
-        ((g - b) / delta).rem_euclid(6.0) / 6.0
-    } else if (max - g).abs() < 1e-15 {
-        ((b - r) / delta + 2.0) / 6.0
+    let c2 = T::from_i32(2);
+    let c6 = T::from_i32(6);
+    let s = delta / (T::ONE - (c2 * l - T::ONE).abs()).max(T::EPSILON_ZERO);
+    let h = if (max - r).abs() < T::EPSILON_ZERO {
+        ((g - b) / delta).rem_euclid(c6) / c6
+    } else if (max - g).abs() < T::EPSILON_ZERO {
+        ((b - r) / delta + c2) / c6
     } else {
-        ((r - g) / delta + 4.0) / 6.0
+        ((r - g) / delta + T::from_i32(4)) / c6
     };
     [h, s, l]
 }
@@ -628,38 +686,43 @@ pub fn rgb_to_hsl(rgb: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::hsl_to_rgb;
 ///
-/// let rgb = hsl_to_rgb([2.0 / 3.0, 1.0, 0.5]);
+/// let rgb = hsl_to_rgb([2.0_f64 / 3.0, 1.0, 0.5]);
 /// assert!(rgb[0].abs() < 1e-12);
 /// assert!(rgb[1].abs() < 1e-12);
 /// assert!((rgb[2] - 1.0).abs() < 1e-12);
 /// ```
-pub fn hsl_to_rgb(hsl: Vec3) -> Vec3 {
+pub fn hsl_to_rgb<T: ColourFloat>(hsl: Vec3<T>) -> Vec3<T> {
     let [h, s, l] = hsl;
-    if s.abs() < 1e-15 {
+    if s.abs() < T::EPSILON_ZERO {
         return [l, l, l];
     }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
+    let half = T::from_ratio(1, 2);
+    let q = if l < half {
+        l * (T::ONE + s)
     } else {
         l + s - l * s
     };
-    let p = 2.0 * l - q;
-    let hue_to_rgb = |mut t: f64| -> f64 {
-        t = t.rem_euclid(1.0);
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
+    let p = T::from_i32(2) * l - q;
+    let one_sixth = T::from_ratio(1, 6);
+    let one_third = T::from_ratio(1, 3);
+    let two_thirds = T::from_ratio(2, 3);
+    let c6 = T::from_i32(6);
+    let hue_to_rgb = |mut t: T| -> T {
+        t = t.rem_euclid(T::ONE);
+        if t < one_sixth {
+            p + (q - p) * c6 * t
+        } else if t < half {
             q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else if t < two_thirds {
+            p + (q - p) * (two_thirds - t) * c6
         } else {
             p
         }
     };
     [
-        hue_to_rgb(h + 1.0 / 3.0),
+        hue_to_rgb(h + one_third),
         hue_to_rgb(h),
-        hue_to_rgb(h - 1.0 / 3.0),
+        hue_to_rgb(h - one_third),
     ]
 }
 
@@ -670,12 +733,12 @@ pub fn hsl_to_rgb(hsl: Vec3) -> Vec3 {
 /// ```
 /// use fornax_colour::YCbCrWeights;
 ///
-/// let (kr, kg, kb) = YCbCrWeights::Bt709.coefficients();
+/// let (kr, kg, kb) = YCbCrWeights::<f64>::Bt709.coefficients();
 /// assert!((kr + kg + kb - 1.0).abs() < 1e-12);
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum YCbCrWeights {
+pub enum YCbCrWeights<T = f64> {
     /// ITU-R BT.601 (`Kr = 0.299`, `Kb = 0.114`).
     Bt601,
     /// ITU-R BT.709 (`Kr = 0.2126`, `Kb = 0.0722`).
@@ -686,13 +749,13 @@ pub enum YCbCrWeights {
     /// Custom `(Kr, Kb)` weights (`Kg = 1 - Kr - Kb`).
     Custom {
         /// Red luma weight.
-        kr: f64,
+        kr: T,
         /// Blue luma weight.
-        kb: f64,
+        kb: T,
     },
 }
 
-impl YCbCrWeights {
+impl<T: ColourFloat> YCbCrWeights<T> {
     /// Returns `(Kr, Kg, Kb)` luma weights summing to `1.0`.
     ///
     /// # Examples
@@ -700,17 +763,29 @@ impl YCbCrWeights {
     /// ```
     /// use fornax_colour::YCbCrWeights;
     ///
-    /// let (kr, kg, kb) = YCbCrWeights::Bt601.coefficients();
+    /// let (kr, kg, kb) = YCbCrWeights::<f64>::Bt601.coefficients();
     /// assert!((kr - 0.299).abs() < 1e-12);
     /// assert!((kg - 0.587).abs() < 1e-12);
     /// assert!((kb - 0.114).abs() < 1e-12);
     /// ```
-    pub const fn coefficients(self) -> (f64, f64, f64) {
+    pub fn coefficients(self) -> (T, T, T) {
         match self {
-            Self::Bt601 => (0.299, 0.587, 0.114),
-            Self::Bt709 => (0.2126, 0.7152, 0.0722),
-            Self::Bt2020 => (0.2627, 0.6780, 0.0593),
-            Self::Custom { kr, kb } => (kr, 1.0 - kr - kb, kb),
+            Self::Bt601 => (
+                T::from_ratio(299, 1000),
+                T::from_ratio(587, 1000),
+                T::from_ratio(114, 1000),
+            ),
+            Self::Bt709 => (
+                T::from_ratio(2126, 10_000),
+                T::from_ratio(7152, 10_000),
+                T::from_ratio(722, 10_000),
+            ),
+            Self::Bt2020 => (
+                T::from_ratio(2627, 10_000),
+                T::from_ratio(6780, 10_000),
+                T::from_ratio(593, 10_000),
+            ),
+            Self::Custom { kr, kb } => (kr, T::ONE - kr - kb, kb),
         }
     }
 }
@@ -723,19 +798,20 @@ impl YCbCrWeights {
 /// ```
 /// use fornax_colour::{YCbCrWeights, rgb_to_ycbcr, ycbcr_to_rgb};
 ///
-/// let rgb = [0.25, 0.5, 0.75];
+/// let rgb = [0.25_f64, 0.5, 0.75];
 /// let ycc = rgb_to_ycbcr(rgb, YCbCrWeights::Bt709);
 /// let back = ycbcr_to_rgb(ycc, YCbCrWeights::Bt709);
 /// assert!((back[0] - rgb[0]).abs() < 1e-12);
 /// assert!((back[1] - rgb[1]).abs() < 1e-12);
 /// assert!((back[2] - rgb[2]).abs() < 1e-12);
 /// ```
-pub fn rgb_to_ycbcr(rgb: Vec3, weights: YCbCrWeights) -> Vec3 {
+pub fn rgb_to_ycbcr<T: ColourFloat>(rgb: Vec3<T>, weights: YCbCrWeights<T>) -> Vec3<T> {
     let (kr, kg, kb) = weights.coefficients();
     let [r, g, b] = rgb;
     let y = kr * r + kg * g + kb * b;
-    let cb = 0.5 * (b - y) / (1.0 - kb) + 0.5;
-    let cr = 0.5 * (r - y) / (1.0 - kr) + 0.5;
+    let half = T::from_ratio(1, 2);
+    let cb = half * (b - y) / (T::ONE - kb) + half;
+    let cr = half * (r - y) / (T::ONE - kr) + half;
     [y, cb, cr]
 }
 
@@ -747,18 +823,20 @@ pub fn rgb_to_ycbcr(rgb: Vec3, weights: YCbCrWeights) -> Vec3 {
 /// ```
 /// use fornax_colour::{YCbCrWeights, ycbcr_to_rgb};
 ///
-/// let rgb = ycbcr_to_rgb([0.5, 0.5, 0.5], YCbCrWeights::Bt709);
+/// let rgb = ycbcr_to_rgb([0.5_f64, 0.5, 0.5], YCbCrWeights::Bt709);
 /// assert!((rgb[0] - 0.5).abs() < 1e-12);
 /// assert!((rgb[1] - 0.5).abs() < 1e-12);
 /// assert!((rgb[2] - 0.5).abs() < 1e-12);
 /// ```
-pub fn ycbcr_to_rgb(ycbcr: Vec3, weights: YCbCrWeights) -> Vec3 {
+pub fn ycbcr_to_rgb<T: ColourFloat>(ycbcr: Vec3<T>, weights: YCbCrWeights<T>) -> Vec3<T> {
     let (kr, kg, kb) = weights.coefficients();
     let [y, cb_raw, cr_raw] = ycbcr;
-    let cb = cb_raw - 0.5;
-    let cr = cr_raw - 0.5;
-    let r = y + 2.0 * (1.0 - kr) * cr;
-    let b = y + 2.0 * (1.0 - kb) * cb;
+    let half = T::from_ratio(1, 2);
+    let c2 = T::from_i32(2);
+    let cb = cb_raw - half;
+    let cr = cr_raw - half;
+    let r = y + c2 * (T::ONE - kr) * cr;
+    let b = y + c2 * (T::ONE - kb) * cb;
     let g = (y - kr * r - kb * b) / kg;
     [r, g, b]
 }
@@ -770,11 +848,11 @@ pub fn ycbcr_to_rgb(ycbcr: Vec3, weights: YCbCrWeights) -> Vec3 {
 /// ```
 /// use fornax_colour::delta_e_cie1976;
 ///
-/// let de = delta_e_cie1976([50.0, 0.0, 0.0], [53.0, 4.0, 0.0]);
+/// let de = delta_e_cie1976([50.0_f64, 0.0, 0.0], [53.0, 4.0, 0.0]);
 /// assert!((de - 5.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn delta_e_cie1976(lab1: Vec3, lab2: Vec3) -> f64 {
+pub fn delta_e_cie1976<T: ColourFloat>(lab1: Vec3<T>, lab2: Vec3<T>) -> T {
     let dl = lab1[0] - lab2[0];
     let da = lab1[1] - lab2[1];
     let db = lab1[2] - lab2[2];
@@ -795,30 +873,34 @@ pub fn delta_e_cie1976(lab1: Vec3, lab2: Vec3) -> f64 {
 /// ```
 /// use fornax_colour::delta_e_cie2000;
 ///
-/// let de = delta_e_cie2000([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485]);
+/// let de = delta_e_cie2000([50.0_f64, 2.6772, -79.7751], [50.0, 0.0, -82.7485]);
 /// assert!((de - 2.0425).abs() < 1e-4);
 /// ```
-pub fn delta_e_cie2000(lab1: Vec3, lab2: Vec3) -> f64 {
+pub fn delta_e_cie2000<T: ColourFloat>(lab1: Vec3<T>, lab2: Vec3<T>) -> T {
     let [l1, a1, b1] = lab1;
     let [l2, a2, b2] = lab2;
+    let half = T::from_ratio(1, 2);
+    let c2 = T::from_i32(2);
+    let c180 = T::from_i32(180);
+    let c360 = T::from_i32(360);
 
     let c1 = a1.hypot(b1);
-    let c2 = a2.hypot(b2);
-    let c_bar = 0.5 * (c1 + c2);
+    let c2_val = a2.hypot(b2);
+    let c_bar = half * (c1 + c2_val);
     let c_bar7 = c_bar.powi(7);
-    let twenty_five7 = 25.0_f64.powi(7);
-    let g = 0.5 * (1.0 - (c_bar7 / (c_bar7 + twenty_five7)).sqrt());
+    let twenty_five7 = T::from_i32(25).powi(7);
+    let g = half * (T::ONE - (c_bar7 / (c_bar7 + twenty_five7)).sqrt());
 
-    let a1_p = (1.0 + g) * a1;
-    let a2_p = (1.0 + g) * a2;
+    let a1_p = (T::ONE + g) * a1;
+    let a2_p = (T::ONE + g) * a2;
     let c1_p = a1_p.hypot(b1);
     let c2_p = a2_p.hypot(b2);
 
-    let hue_prime = |a_p: f64, b: f64| -> f64 {
-        if a_p == 0.0 && b == 0.0 {
-            0.0
+    let hue_prime = |a_p: T, b: T| -> T {
+        if a_p == T::ZERO && b == T::ZERO {
+            T::ZERO
         } else {
-            b.atan2(a_p).to_degrees().rem_euclid(360.0)
+            b.atan2(a_p).to_degrees().rem_euclid(c360)
         }
     };
     let h1_p = hue_prime(a1_p, b1);
@@ -828,45 +910,52 @@ pub fn delta_e_cie2000(lab1: Vec3, lab2: Vec3) -> f64 {
     let dc_p = c2_p - c1_p;
 
     let c_prod = c1_p * c2_p;
-    let dh_p = if c_prod == 0.0 {
-        0.0
+    let dh_p = if c_prod == T::ZERO {
+        T::ZERO
     } else {
         let diff = h2_p - h1_p;
-        if diff.abs() <= 180.0 {
+        if diff.abs() <= c180 {
             diff
-        } else if diff > 180.0 {
-            diff - 360.0
+        } else if diff > c180 {
+            diff - c360
         } else {
-            diff + 360.0
+            diff + c360
         }
     };
-    let d_big_h_p = 2.0 * c_prod.sqrt() * (0.5 * dh_p).to_radians().sin();
+    let d_big_h_p = c2 * c_prod.sqrt() * (half * dh_p).to_radians().sin();
 
-    let l_bar_p = 0.5 * (l1 + l2);
-    let c_bar_p = 0.5 * (c1_p + c2_p);
-    let h_bar_p = if c_prod == 0.0 {
+    let l_bar_p = half * (l1 + l2);
+    let c_bar_p = half * (c1_p + c2_p);
+    let h_bar_p = if c_prod == T::ZERO {
         h1_p + h2_p
-    } else if (h1_p - h2_p).abs() <= 180.0 {
-        0.5 * (h1_p + h2_p)
-    } else if h1_p + h2_p < 360.0 {
-        0.5 * (h1_p + h2_p + 360.0)
+    } else if (h1_p - h2_p).abs() <= c180 {
+        half * (h1_p + h2_p)
+    } else if h1_p + h2_p < c360 {
+        half * (h1_p + h2_p + c360)
     } else {
-        0.5 * (h1_p + h2_p - 360.0)
+        half * (h1_p + h2_p - c360)
     };
 
-    let t = 1.0 - 0.17 * (h_bar_p - 30.0).to_radians().cos()
-        + 0.24 * (2.0 * h_bar_p).to_radians().cos()
-        + 0.32 * (3.0 * h_bar_p + 6.0).to_radians().cos()
-        - 0.20 * (4.0 * h_bar_p - 63.0).to_radians().cos();
+    let t = T::ONE - T::from_ratio(17, 100) * (h_bar_p - T::from_i32(30)).to_radians().cos()
+        + T::from_ratio(24, 100) * (c2 * h_bar_p).to_radians().cos()
+        + T::from_ratio(32, 100)
+            * (T::from_i32(3) * h_bar_p + T::from_i32(6))
+                .to_radians()
+                .cos()
+        - T::from_ratio(20, 100)
+            * (T::from_i32(4) * h_bar_p - T::from_i32(63))
+                .to_radians()
+                .cos();
 
-    let d_theta = 30.0 * (-((h_bar_p - 275.0) / 25.0).powi(2)).exp();
+    let d_theta =
+        T::from_i32(30) * (-((h_bar_p - T::from_i32(275)) / T::from_i32(25)).powi(2)).exp();
     let c_bar_p7 = c_bar_p.powi(7);
-    let r_c = 2.0 * (c_bar_p7 / (c_bar_p7 + twenty_five7)).sqrt();
-    let l_term = (l_bar_p - 50.0).powi(2);
-    let s_l = 1.0 + (0.015 * l_term) / (20.0 + l_term).sqrt();
-    let s_c = 1.0 + 0.045 * c_bar_p;
-    let s_h = 1.0 + 0.015 * c_bar_p * t;
-    let r_t = -(2.0 * d_theta).to_radians().sin() * r_c;
+    let r_c = c2 * (c_bar_p7 / (c_bar_p7 + twenty_five7)).sqrt();
+    let l_term = (l_bar_p - T::from_i32(50)).powi(2);
+    let s_l = T::ONE + (T::from_ratio(15, 1000) * l_term) / (T::from_i32(20) + l_term).sqrt();
+    let s_c = T::ONE + T::from_ratio(45, 1000) * c_bar_p;
+    let s_h = T::ONE + T::from_ratio(15, 1000) * c_bar_p * t;
+    let r_t = -(c2 * d_theta).to_radians().sin() * r_c;
 
     let term_l = dl_p / s_l;
     let term_c = dc_p / s_c;
@@ -877,4 +966,4 @@ pub fn delta_e_cie2000(lab1: Vec3, lab2: Vec3) -> f64 {
 /// Computes `spow(x, 1/3)` helper re-exported internally if needed.
 #[allow(dead_code)]
 #[inline]
-pub(crate) fn cbrt_signed(x: f64) -> f64 { spow(x, 1.0 / 3.0) }
+pub(crate) fn cbrt_signed<T: ColourFloat>(x: T) -> T { spow(x, T::from_ratio(1, 3)) }

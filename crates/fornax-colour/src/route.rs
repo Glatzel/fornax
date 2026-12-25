@@ -8,6 +8,7 @@ use crate::graph::{
     ColourNode, ConversionGraph, ConversionPlan, FusionGroup, NodeCategory, StepKind,
 };
 use crate::math::Mat3;
+use crate::scalar::ColourFloat;
 
 /// Output format for printing or serializing a [`ConversionPlan`] route.
 ///
@@ -114,7 +115,7 @@ impl Default for MermaidOptions {
     }
 }
 
-pub(crate) fn format_plan(plan: &ConversionPlan, format: RouteFormat) -> String {
+pub(crate) fn format_plan<T: ColourFloat>(plan: &ConversionPlan<T>, format: RouteFormat) -> String {
     match format {
         RouteFormat::Mermaid => format_plan_mermaid(plan, &MermaidOptions::default()),
         RouteFormat::Unicode => format_plan_box_flow(plan, true),
@@ -125,7 +126,10 @@ pub(crate) fn format_plan(plan: &ConversionPlan, format: RouteFormat) -> String 
     }
 }
 
-pub(crate) fn format_plan_mermaid(plan: &ConversionPlan, options: &MermaidOptions) -> String {
+pub(crate) fn format_plan_mermaid<T: ColourFloat>(
+    plan: &ConversionPlan<T>,
+    options: &MermaidOptions,
+) -> String {
     let mut out = String::new();
     if options.include_fence {
         out.push_str("```mermaid\n");
@@ -142,7 +146,6 @@ pub(crate) fn format_plan_mermaid(plan: &ConversionPlan, options: &MermaidOption
         return out.trim_end().to_string();
     }
 
-    // Declare nodes n0..=nK with category-appropriate Mermaid shapes.
     let mut node_list = Vec::with_capacity(steps.len() + 1);
     node_list.push(plan.source());
     for step in steps {
@@ -206,7 +209,10 @@ pub(crate) fn format_plan_mermaid(plan: &ConversionPlan, options: &MermaidOption
     out.trim_end().to_string()
 }
 
-pub(crate) fn format_plan_box_flow(plan: &ConversionPlan, unicode: bool) -> String {
+pub(crate) fn format_plan_box_flow<T: ColourFloat>(
+    plan: &ConversionPlan<T>,
+    unicode: bool,
+) -> String {
     let steps = plan.steps();
     let mut out = String::new();
     let (tl, tr, bl, br, h, v, arrow) = if unicode {
@@ -265,7 +271,7 @@ pub(crate) fn format_plan_box_flow(plan: &ConversionPlan, unicode: bool) -> Stri
     out.trim_end().to_string()
 }
 
-pub(crate) fn format_plan_short(plan: &ConversionPlan) -> String {
+pub(crate) fn format_plan_short<T: ColourFloat>(plan: &ConversionPlan<T>) -> String {
     let steps = plan.steps();
     if steps.is_empty() {
         return format!("{} (identity)", plan.source());
@@ -277,7 +283,7 @@ pub(crate) fn format_plan_short(plan: &ConversionPlan) -> String {
     out
 }
 
-pub(crate) fn format_plan_detailed(plan: &ConversionPlan) -> String {
+pub(crate) fn format_plan_detailed<T: ColourFloat>(plan: &ConversionPlan<T>) -> String {
     let mut out = String::new();
     let steps = plan.steps();
     let bar = "=".repeat(72);
@@ -348,7 +354,7 @@ pub(crate) fn format_plan_detailed(plan: &ConversionPlan) -> String {
     out.trim_end().to_string()
 }
 
-pub(crate) fn format_plan_dot(plan: &ConversionPlan) -> String {
+pub(crate) fn format_plan_dot<T: ColourFloat>(plan: &ConversionPlan<T>) -> String {
     let mut out = String::new();
     out.push_str("digraph conversion_route {\n");
     out.push_str("    rankdir=LR;\n");
@@ -422,7 +428,7 @@ pub(crate) fn format_plan_dot(plan: &ConversionPlan) -> String {
     out
 }
 
-pub(crate) fn format_graph_mermaid(graph: &ConversionGraph) -> String {
+pub(crate) fn format_graph_mermaid<T: ColourFloat>(graph: &ConversionGraph<T>) -> String {
     let mut out = String::from("flowchart LR\n");
     let nodes = graph.nodes();
     let mut id_map = HashMap::with_capacity(nodes.len());
@@ -442,7 +448,7 @@ pub(crate) fn format_graph_mermaid(graph: &ConversionGraph) -> String {
     out.trim_end().to_string()
 }
 
-pub(crate) fn format_graph_dot(graph: &ConversionGraph) -> String {
+pub(crate) fn format_graph_dot<T: ColourFloat>(graph: &ConversionGraph<T>) -> String {
     let mut out = String::from("digraph colour_conversion_graph {\n    rankdir=LR;\n");
     let nodes = graph.nodes();
     let mut id_map = HashMap::with_capacity(nodes.len());
@@ -463,13 +469,16 @@ pub(crate) fn format_graph_dot(graph: &ConversionGraph) -> String {
     out
 }
 
-fn find_fusion_group(groups: &[FusionGroup], step_idx: usize) -> Option<&FusionGroup> {
+fn find_fusion_group<T: ColourFloat>(
+    groups: &[FusionGroup<T>],
+    step_idx: usize,
+) -> Option<&FusionGroup<T>> {
     groups
         .iter()
         .find(|g| step_idx >= g.start_step && step_idx <= g.end_step)
 }
 
-fn mermaid_shape(node: &ColourNode, escaped_label: &str) -> String {
+fn mermaid_shape<T: ColourFloat>(node: &ColourNode<T>, escaped_label: &str) -> String {
     match node.category() {
         NodeCategory::Rgb => format!("[\"{escaped_label}\"]"),
         NodeCategory::Tristimulus => format!("{{\"{escaped_label}\"}}"),
@@ -483,12 +492,14 @@ fn escape_mermaid(input: &str) -> String { input.replace('"', "&quot;") }
 
 fn escape_dot(input: &str) -> String { input.replace('\\', "\\\\").replace('"', "\\\"") }
 
-fn format_matrix_lines(out: &mut String, matrix: &Mat3, indent: &str) {
+fn format_matrix_lines<T: ColourFloat>(out: &mut String, matrix: &Mat3<T>, indent: &str) {
     for row in matrix {
         let _ = writeln!(
             out,
             "{indent}[{:>11.7}, {:>11.7}, {:>11.7}]",
-            row[0], row[1], row[2]
+            row[0].to_f64(),
+            row[1].to_f64(),
+            row[2].to_f64()
         );
     }
 }

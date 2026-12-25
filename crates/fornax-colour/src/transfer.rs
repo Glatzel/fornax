@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::math::{Vec3, spow};
+use crate::scalar::ColourFloat;
 
 /// Opto-electronic / electro-optical transfer function for RGB colourspaces.
 ///
@@ -11,21 +12,21 @@ use crate::math::{Vec3, spow};
 /// ```
 /// use fornax_colour::TransferFunction;
 ///
-/// let encoded = TransferFunction::Srgb.encode(0.2);
+/// let encoded = TransferFunction::Srgb.encode(0.2_f64);
 /// let decoded = TransferFunction::Srgb.decode(encoded);
 /// assert!((decoded - 0.2).abs() < 1e-12);
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-pub enum TransferFunction {
+pub enum TransferFunction<T = f64> {
     /// Linear (identity) transfer function.
     #[default]
     Linear,
     /// IEC 61966-2-1 sRGB transfer function (extended sign-preserving domain).
     Srgb,
     /// Pure power-law gamma `x^(1 / gamma)` (extended sign-preserving domain).
-    Gamma(f64),
+    Gamma(T),
     /// Adobe RGB (1998) gamma `563 / 256` (~2.19921875).
     AdobeRgb,
     /// ProPhoto RGB (ROMM RGB, gamma 1.8 with linear toe).
@@ -44,7 +45,7 @@ pub enum TransferFunction {
     AcesCct,
 }
 
-impl TransferFunction {
+impl<T: ColourFloat> TransferFunction<T> {
     /// Returns the human-readable name of this transfer function.
     ///
     /// # Examples
@@ -52,8 +53,8 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// assert_eq!(TransferFunction::Srgb.name(), "sRGB");
-    /// assert_eq!(TransferFunction::AcesCct.name(), "ACEScct");
+    /// assert_eq!(TransferFunction::<f64>::Srgb.name(), "sRGB");
+    /// assert_eq!(TransferFunction::<f64>::AcesCct.name(), "ACEScct");
     /// ```
     pub const fn name(self) -> &'static str {
         match self {
@@ -79,8 +80,8 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// assert!(TransferFunction::Linear.is_linear());
-    /// assert!(!TransferFunction::Srgb.is_linear());
+    /// assert!(TransferFunction::<f64>::Linear.is_linear());
+    /// assert!(!TransferFunction::<f64>::Srgb.is_linear());
     /// ```
     #[inline]
     pub const fn is_linear(self) -> bool { matches!(self, Self::Linear) }
@@ -101,45 +102,58 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// assert!((TransferFunction::Srgb.encode(1.0) - 1.0).abs() < 1e-12);
-    /// assert!((TransferFunction::Srgb.encode(0.0)).abs() < 1e-12);
+    /// assert!((TransferFunction::Srgb.encode(1.0_f64) - 1.0).abs() < 1e-12);
+    /// assert!((TransferFunction::Srgb.encode(0.0_f64)).abs() < 1e-12);
     /// ```
     #[inline]
-    pub fn encode(self, linear: f64) -> f64 {
+    pub fn encode(self, linear: T) -> T {
         match self {
             Self::Linear => linear,
             Self::Srgb => {
                 let sign = linear.signum();
                 let abs = linear.abs();
-                let encoded = if abs <= 0.003_130_8 {
-                    12.92 * abs
+                let encoded = if abs <= T::from_ratio(31_308, 10_000_000) {
+                    T::from_ratio(1292, 100) * abs
                 } else {
-                    1.055 * abs.powf(1.0 / 2.4) - 0.055
+                    T::from_ratio(1055, 1000) * abs.powf(T::from_ratio(10, 24))
+                        - T::from_ratio(55, 1000)
                 };
-                if linear == 0.0 { 0.0 } else { sign * encoded }
-            }
-            Self::Gamma(gamma) => {
-                if gamma <= 0.0 || !gamma.is_finite() {
-                    linear
+                if linear == T::ZERO {
+                    T::ZERO
                 } else {
-                    spow(linear, 1.0 / gamma)
+                    sign * encoded
                 }
             }
-            Self::AdobeRgb => spow(linear, 256.0 / 563.0),
+            Self::Gamma(gamma) => {
+                if gamma <= T::ZERO || !gamma.is_finite() {
+                    linear
+                } else {
+                    spow(linear, T::ONE / gamma)
+                }
+            }
+            Self::AdobeRgb => spow(linear, T::from_ratio(256, 563)),
             Self::ProPhotoRgb => {
-                const ET: f64 = 1.0 / 512.0;
+                let et = T::from_ratio(1, 512);
                 let sign = linear.signum();
                 let abs = linear.abs();
-                let encoded = if abs < ET {
-                    16.0 * abs
+                let encoded = if abs < et {
+                    T::from_i32(16) * abs
                 } else {
-                    abs.powf(1.0 / 1.8)
+                    abs.powf(T::from_ratio(10, 18))
                 };
-                if linear == 0.0 { 0.0 } else { sign * encoded }
+                if linear == T::ZERO {
+                    T::ZERO
+                } else {
+                    sign * encoded
+                }
             }
-            Self::Bt709 => encode_bt(linear, 1.099, 0.018),
-            Self::Bt2020 => encode_bt(linear, 1.099_296_826_809_44, 0.018_053_968_510_807),
-            Self::DciP3 => spow(linear, 1.0 / 2.6),
+            Self::Bt709 => encode_bt(linear, T::from_ratio(1099, 1000), T::from_ratio(18, 1000)),
+            Self::Bt2020 => encode_bt(
+                linear,
+                T::from_ratio(109_929_682_680_944, 100_000_000_000_000),
+                T::from_ratio(18_053_968_510_807, 1_000_000_000_000_000),
+            ),
+            Self::DciP3 => spow(linear, T::from_ratio(10, 26)),
             Self::Pq => encode_pq(linear),
             Self::Hlg => encode_hlg(linear),
             Self::AcesCct => encode_acescct(linear),
@@ -161,42 +175,59 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// let x = 0.5;
+    /// let x = 0.5_f64;
     /// let decoded = TransferFunction::Bt709.decode(TransferFunction::Bt709.encode(x));
     /// assert!((decoded - x).abs() < 1e-12);
     /// ```
     #[inline]
-    pub fn decode(self, encoded: f64) -> f64 {
+    pub fn decode(self, encoded: T) -> T {
         match self {
             Self::Linear => encoded,
             Self::Srgb => {
                 let sign = encoded.signum();
                 let abs = encoded.abs();
-                let linear = if abs <= 0.040_45 {
-                    abs / 12.92
+                let linear = if abs <= T::from_ratio(4045, 100_000) {
+                    abs / T::from_ratio(1292, 100)
                 } else {
-                    ((abs + 0.055) / 1.055).powf(2.4)
+                    ((abs + T::from_ratio(55, 1000)) / T::from_ratio(1055, 1000))
+                        .powf(T::from_ratio(24, 10))
                 };
-                if encoded == 0.0 { 0.0 } else { sign * linear }
+                if encoded == T::ZERO {
+                    T::ZERO
+                } else {
+                    sign * linear
+                }
             }
             Self::Gamma(gamma) => {
-                if gamma <= 0.0 || !gamma.is_finite() {
+                if gamma <= T::ZERO || !gamma.is_finite() {
                     encoded
                 } else {
                     spow(encoded, gamma)
                 }
             }
-            Self::AdobeRgb => spow(encoded, 563.0 / 256.0),
+            Self::AdobeRgb => spow(encoded, T::from_ratio(563, 256)),
             Self::ProPhotoRgb => {
-                const ET2: f64 = 16.0 / 512.0;
+                let et2 = T::from_ratio(16, 512);
                 let sign = encoded.signum();
                 let abs = encoded.abs();
-                let linear = if abs < ET2 { abs / 16.0 } else { abs.powf(1.8) };
-                if encoded == 0.0 { 0.0 } else { sign * linear }
+                let linear = if abs < et2 {
+                    abs / T::from_i32(16)
+                } else {
+                    abs.powf(T::from_ratio(18, 10))
+                };
+                if encoded == T::ZERO {
+                    T::ZERO
+                } else {
+                    sign * linear
+                }
             }
-            Self::Bt709 => decode_bt(encoded, 1.099, 0.018),
-            Self::Bt2020 => decode_bt(encoded, 1.099_296_826_809_44, 0.018_053_968_510_807),
-            Self::DciP3 => spow(encoded, 2.6),
+            Self::Bt709 => decode_bt(encoded, T::from_ratio(1099, 1000), T::from_ratio(18, 1000)),
+            Self::Bt2020 => decode_bt(
+                encoded,
+                T::from_ratio(109_929_682_680_944, 100_000_000_000_000),
+                T::from_ratio(18_053_968_510_807, 1_000_000_000_000_000),
+            ),
+            Self::DciP3 => spow(encoded, T::from_ratio(26, 10)),
             Self::Pq => decode_pq(encoded),
             Self::Hlg => decode_hlg(encoded),
             Self::AcesCct => decode_acescct(encoded),
@@ -218,11 +249,11 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// let out = TransferFunction::Linear.encode_rgb([0.1, 0.2, 0.3]);
+    /// let out = TransferFunction::Linear.encode_rgb([0.1_f64, 0.2, 0.3]);
     /// assert_eq!(out, [0.1, 0.2, 0.3]);
     /// ```
     #[inline]
-    pub fn encode_rgb(self, rgb: Vec3) -> Vec3 {
+    pub fn encode_rgb(self, rgb: Vec3<T>) -> Vec3<T> {
         [
             self.encode(rgb[0]),
             self.encode(rgb[1]),
@@ -245,12 +276,12 @@ impl TransferFunction {
     /// ```
     /// use fornax_colour::TransferFunction;
     ///
-    /// let out = TransferFunction::Srgb.decode_rgb([1.0, 0.0, 0.5]);
+    /// let out = TransferFunction::Srgb.decode_rgb([1.0_f64, 0.0, 0.5]);
     /// assert!((out[0] - 1.0).abs() < 1e-12);
     /// assert!((out[1]).abs() < 1e-12);
     /// ```
     #[inline]
-    pub fn decode_rgb(self, rgb: Vec3) -> Vec3 {
+    pub fn decode_rgb(self, rgb: Vec3<T>) -> Vec3<T> {
         [
             self.decode(rgb[0]),
             self.decode(rgb[1]),
@@ -259,7 +290,7 @@ impl TransferFunction {
     }
 }
 
-impl fmt::Display for TransferFunction {
+impl<T: ColourFloat> fmt::Display for TransferFunction<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gamma(g) => write!(formatter, "Gamma({g})"),
@@ -269,95 +300,113 @@ impl fmt::Display for TransferFunction {
 }
 
 #[inline]
-fn encode_bt(linear: f64, alpha: f64, beta: f64) -> f64 {
+fn encode_bt<T: ColourFloat>(linear: T, alpha: T, beta: T) -> T {
     let sign = linear.signum();
     let abs = linear.abs();
+    let k = T::from_ratio(45, 10);
     let encoded = if abs < beta {
-        4.5 * abs
+        k * abs
     } else {
-        alpha * abs.powf(0.45) - (alpha - 1.0)
+        alpha * abs.powf(T::from_ratio(45, 100)) - (alpha - T::ONE)
     };
-    if linear == 0.0 { 0.0 } else { sign * encoded }
+    if linear == T::ZERO {
+        T::ZERO
+    } else {
+        sign * encoded
+    }
 }
 
 #[inline]
-fn decode_bt(encoded: f64, alpha: f64, beta: f64) -> f64 {
+fn decode_bt<T: ColourFloat>(encoded: T, alpha: T, beta: T) -> T {
     let sign = encoded.signum();
     let abs = encoded.abs();
-    let linear = if abs < 4.5 * beta {
-        abs / 4.5
+    let k = T::from_ratio(45, 10);
+    let linear = if abs < k * beta {
+        abs / k
     } else {
-        ((abs + (alpha - 1.0)) / alpha).powf(1.0 / 0.45)
+        ((abs + (alpha - T::ONE)) / alpha).powf(T::from_ratio(100, 45))
     };
-    if encoded == 0.0 { 0.0 } else { sign * linear }
-}
-
-const PQ_M1: f64 = 2610.0 / 16384.0;
-const PQ_M2: f64 = (2523.0 / 4096.0) * 128.0;
-const PQ_C1: f64 = 3424.0 / 4096.0;
-const PQ_C2: f64 = (2413.0 / 4096.0) * 32.0;
-const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0;
-
-#[inline]
-fn encode_pq(linear: f64) -> f64 {
-    let y = linear.max(0.0);
-    let y_m1 = y.powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * y_m1) / (1.0 + PQ_C3 * y_m1)).powf(PQ_M2)
-}
-
-#[inline]
-fn decode_pq(encoded: f64) -> f64 {
-    let v = encoded.max(0.0);
-    let v_inv_m2 = v.powf(1.0 / PQ_M2);
-    let num = (v_inv_m2 - PQ_C1).max(0.0);
-    let den = (PQ_C2 - PQ_C3 * v_inv_m2).max(1e-18);
-    (num / den).powf(1.0 / PQ_M1)
-}
-
-const HLG_A: f64 = 0.178_832_77;
-const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
-
-#[inline]
-fn encode_hlg(linear: f64) -> f64 {
-    let e = linear.max(0.0);
-    if e <= 1.0 / 12.0 {
-        (3.0 * e).sqrt()
+    if encoded == T::ZERO {
+        T::ZERO
     } else {
-        let c = 0.5 - HLG_A * (4.0 * HLG_A).ln();
-        HLG_A * (12.0 * e - HLG_B).ln() + c
+        sign * linear
     }
 }
 
 #[inline]
-fn decode_hlg(encoded: f64) -> f64 {
-    let e_p = encoded.max(0.0);
-    if e_p <= 0.5 {
-        (e_p * e_p) / 3.0
-    } else {
-        let c = 0.5 - HLG_A * (4.0 * HLG_A).ln();
-        (((e_p - c) / HLG_A).exp() + HLG_B) / 12.0
-    }
-}
-
-const ACESCCT_X_BRK: f64 = 0.007_812_5;
-const ACESCCT_Y_BRK: f64 = 0.155_251_141_552_511;
-const ACESCCT_A: f64 = 10.540_237_741_654_5;
-const ACESCCT_B: f64 = 0.072_905_534_195_835_5;
-
-#[inline]
-fn encode_acescct(linear: f64) -> f64 {
-    if linear <= ACESCCT_X_BRK {
-        ACESCCT_A * linear + ACESCCT_B
-    } else {
-        (linear.log2() + 9.72) / 17.52
-    }
+fn encode_pq<T: ColourFloat>(linear: T) -> T {
+    let m1 = T::from_ratio(2610, 16_384);
+    let m2 = T::from_ratio(2523 * 128, 4096);
+    let c1 = T::from_ratio(3424, 4096);
+    let c2 = T::from_ratio(2413 * 32, 4096);
+    let c3 = T::from_ratio(2392 * 32, 4096);
+    let y = linear.max(T::ZERO);
+    let y_m1 = y.powf(m1);
+    ((c1 + c2 * y_m1) / (T::ONE + c3 * y_m1)).powf(m2)
 }
 
 #[inline]
-fn decode_acescct(encoded: f64) -> f64 {
-    if encoded <= ACESCCT_Y_BRK {
-        (encoded - ACESCCT_B) / ACESCCT_A
+fn decode_pq<T: ColourFloat>(encoded: T) -> T {
+    let m1 = T::from_ratio(2610, 16_384);
+    let m2 = T::from_ratio(2523 * 128, 4096);
+    let c1 = T::from_ratio(3424, 4096);
+    let c2 = T::from_ratio(2413 * 32, 4096);
+    let c3 = T::from_ratio(2392 * 32, 4096);
+    let v = encoded.max(T::ZERO);
+    let v_inv_m2 = v.powf(T::ONE / m2);
+    let num = (v_inv_m2 - c1).max(T::ZERO);
+    let den = (c2 - c3 * v_inv_m2).max(T::EPSILON_ZERO);
+    (num / den).powf(T::ONE / m1)
+}
+
+#[inline]
+fn encode_hlg<T: ColourFloat>(linear: T) -> T {
+    let a = T::from_ratio(17_883_277, 100_000_000);
+    let b = T::ONE - T::from_i32(4) * a;
+    let e = linear.max(T::ZERO);
+    if e <= T::from_ratio(1, 12) {
+        (T::from_i32(3) * e).sqrt()
     } else {
-        2.0_f64.powf(encoded * 17.52 - 9.72)
+        let half = T::from_ratio(1, 2);
+        let c = half - a * (T::from_i32(4) * a).ln();
+        a * (T::from_i32(12) * e - b).ln() + c
+    }
+}
+
+#[inline]
+fn decode_hlg<T: ColourFloat>(encoded: T) -> T {
+    let a = T::from_ratio(17_883_277, 100_000_000);
+    let b = T::ONE - T::from_i32(4) * a;
+    let e_p = encoded.max(T::ZERO);
+    let half = T::from_ratio(1, 2);
+    if e_p <= half {
+        (e_p * e_p) / T::from_i32(3)
+    } else {
+        let c = half - a * (T::from_i32(4) * a).ln();
+        (((e_p - c) / a).exp() + b) / T::from_i32(12)
+    }
+}
+
+#[inline]
+fn encode_acescct<T: ColourFloat>(linear: T) -> T {
+    let x_brk = T::from_ratio(78_125, 10_000_000);
+    let a = T::from_ratio(105_402_377_416_545, 10_000_000_000_000);
+    let b = T::from_ratio(729_055_341_958_355, 10_000_000_000_000_000);
+    if linear <= x_brk {
+        a * linear + b
+    } else {
+        (linear.log2() + T::from_ratio(972, 100)) / T::from_ratio(1752, 100)
+    }
+}
+
+#[inline]
+fn decode_acescct<T: ColourFloat>(encoded: T) -> T {
+    let y_brk = T::from_ratio(155_251_141_552_511, 1_000_000_000_000_000);
+    let a = T::from_ratio(105_402_377_416_545, 10_000_000_000_000);
+    let b = T::from_ratio(729_055_341_958_355, 10_000_000_000_000_000);
+    if encoded <= y_brk {
+        (encoded - b) / a
+    } else {
+        T::from_i32(2).powf(encoded * T::from_ratio(1752, 100) - T::from_ratio(972, 100))
     }
 }

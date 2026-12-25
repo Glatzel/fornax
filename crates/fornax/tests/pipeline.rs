@@ -100,14 +100,23 @@ fn develop_builder_and_save_tiff_roundtrip() {
 #[cfg(feature = "colour")]
 #[test]
 fn convert_colour_operator_transforms_rgb_frame() {
-    let op = ops::ConvertColour::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
-    let img = RgbImage::<f32>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
-    let frame = Frame::new(img, ());
-    let out = op.apply(frame).unwrap().into_data();
-    let px = out.as_raw();
-    assert!((px[0] - 1.0).abs() < 2e-4);
-    assert!(px[1].abs() < 2e-4);
-    assert!(px[2].abs() < 2e-4);
+    let op32 =
+        ops::ConvertColour::<f32>::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
+    let img32 = RgbImage::<f32>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+    let out32 = op32.apply(Frame::new(img32, ())).unwrap().into_data();
+    let px32 = out32.as_raw();
+    assert!((px32[0] - 1.0).abs() < 2e-4);
+    assert!(px32[1].abs() < 2e-4);
+    assert!(px32[2].abs() < 2e-4);
+
+    let op64 =
+        ops::ConvertColour::<f64>::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
+    let img64 = RgbImage::<f64>::from_raw(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+    let out64 = op64.apply(Frame::new(img64, ())).unwrap().into_data();
+    let px64 = out64.as_raw();
+    assert!((px64[0] - 1.0).abs() < 2e-4);
+    assert!(px64[1].abs() < 2e-4);
+    assert!(px64[2].abs() < 2e-4);
 }
 
 #[cfg(feature = "colour")]

@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use rayon::prelude::*;
 use crate::adaptation::{ChromaticAdaptationTransform, matrix_chromatic_adaptation};
 use crate::error::ColourError;
 use crate::illuminant::Illuminant;
-use crate::math::{IDENTITY_MAT3, Mat3, Vec3, mat3_inv, mat3_mul, mat3_mul_vec3};
+use crate::math::{Mat3, Vec3, identity_mat3, mat3_inv, mat3_mul, mat3_mul_vec3};
 use crate::models::{
     YCbCrWeights, hsl_to_rgb, hsv_to_rgb, lab_to_lchab, lab_to_xyz, lchab_to_lab, lchuv_to_luv,
     lms_to_xyz, luv_to_lchuv, luv_to_xyz, oklab_to_oklch, oklab_to_xyz, oklch_to_oklab, rgb_to_hsl,
@@ -26,9 +27,10 @@ use crate::route::{
     format_plan_box_flow, format_plan_detailed, format_plan_dot, format_plan_mermaid,
     format_plan_short,
 };
+use crate::scalar::ColourFloat;
 use crate::transfer::TransferFunction;
 
-type TransformFn = Arc<dyn Fn(Vec3) -> Vec3 + Send + Sync>;
+type TransformFn<T> = Arc<dyn Fn(Vec3<T>) -> Vec3<T> + Send + Sync>;
 
 /// Visual/semantic category of a [`ColourNode`] used for diagram styling.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -57,34 +59,34 @@ pub enum NodeCategory {
 /// assert_eq!(src, ColourNode::srgb());
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-pub enum ColourNode {
+pub enum ColourNode<T = f64> {
     /// Scene-linear RGB colourspace.
     LinearRgb(RgbSpace),
     /// Transfer-encoded (OETF-applied) RGB colourspace.
     EncodedRgb(RgbSpace),
     /// CIE XYZ tristimulus space under the given illuminant.
-    CieXyz(Illuminant),
+    CieXyz(Illuminant<T>),
     /// CIE xyY chromaticity-luminance space under the given illuminant.
-    CieXyy(Illuminant),
+    CieXyy(Illuminant<T>),
     /// CIE 1960 UCS space under the given illuminant.
-    CieUcs(Illuminant),
+    CieUcs(Illuminant<T>),
     /// CIE L*a*b* space under the given illuminant.
-    CieLab(Illuminant),
+    CieLab(Illuminant<T>),
     /// Cylindrical CIE L*C*h(ab) space under the given illuminant.
-    CieLchab(Illuminant),
+    CieLchab(Illuminant<T>),
     /// CIE L*u*v* space under the given illuminant.
-    CieLuv(Illuminant),
+    CieLuv(Illuminant<T>),
     /// Cylindrical CIE L*C*h(uv) space under the given illuminant.
-    CieLchuv(Illuminant),
+    CieLchuv(Illuminant<T>),
     /// Oklab perceptual space (D65-referenced).
     Oklab,
     /// Cylindrical Oklch space (D65-referenced).
     Oklch,
     /// Cone-response LMS space under the given illuminant.
-    Lms(Illuminant),
+    Lms(Illuminant<T>),
     /// HSV normalized `[0, 1]` derived from an encoded RGB space.
     Hsv(RgbSpace),
     /// HSL normalized `[0, 1]` derived from an encoded RGB space.
@@ -95,7 +97,7 @@ pub enum ColourNode {
     Custom(String),
 }
 
-impl ColourNode {
+impl<T> ColourNode<T> {
     /// Encoded sRGB node.
     pub const fn srgb() -> Self { Self::EncodedRgb(RgbSpace::Srgb) }
     /// Linear sRGB node.
@@ -121,7 +123,7 @@ impl ColourNode {
     /// CIE XYZ under D50.
     pub const fn xyz_d50() -> Self { Self::CieXyz(Illuminant::D50) }
     /// CIE XYZ under `illuminant`.
-    pub const fn xyz(illuminant: Illuminant) -> Self { Self::CieXyz(illuminant) }
+    pub const fn xyz(illuminant: Illuminant<T>) -> Self { Self::CieXyz(illuminant) }
     /// CIE xyY under D65.
     pub const fn xyy_d65() -> Self { Self::CieXyy(Illuminant::D65) }
     /// CIE L*a*b* under D65.
@@ -156,9 +158,15 @@ impl ColourNode {
     /// ```
     /// use fornax_colour::{ColourNode, NodeCategory};
     ///
-    /// assert_eq!(ColourNode::srgb().category(), NodeCategory::Rgb);
-    /// assert_eq!(ColourNode::xyz_d65().category(), NodeCategory::Tristimulus);
-    /// assert_eq!(ColourNode::oklab().category(), NodeCategory::Perceptual);
+    /// assert_eq!(ColourNode::<f64>::srgb().category(), NodeCategory::Rgb);
+    /// assert_eq!(
+    ///     ColourNode::<f64>::xyz_d65().category(),
+    ///     NodeCategory::Tristimulus
+    /// );
+    /// assert_eq!(
+    ///     ColourNode::<f64>::oklab().category(),
+    ///     NodeCategory::Perceptual
+    /// );
     /// ```
     pub const fn category(&self) -> NodeCategory {
         match self {
@@ -178,11 +186,59 @@ impl ColourNode {
     }
 }
 
-impl fmt::Display for ColourNode {
+impl<T: ColourFloat> PartialEq for ColourNode<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LinearRgb(a), Self::LinearRgb(b))
+            | (Self::EncodedRgb(a), Self::EncodedRgb(b))
+            | (Self::Hsv(a), Self::Hsv(b))
+            | (Self::Hsl(a), Self::Hsl(b))
+            | (Self::YCbCr(a), Self::YCbCr(b)) => a == b,
+            (Self::CieXyz(a), Self::CieXyz(b))
+            | (Self::CieXyy(a), Self::CieXyy(b))
+            | (Self::CieUcs(a), Self::CieUcs(b))
+            | (Self::CieLab(a), Self::CieLab(b))
+            | (Self::CieLchab(a), Self::CieLchab(b))
+            | (Self::CieLuv(a), Self::CieLuv(b))
+            | (Self::CieLchuv(a), Self::CieLchuv(b))
+            | (Self::Lms(a), Self::Lms(b)) => a == b,
+            (Self::Oklab, Self::Oklab) | (Self::Oklch, Self::Oklch) => true,
+            (Self::Custom(a), Self::Custom(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<T: ColourFloat> Eq for ColourNode<T> {}
+
+impl<T: ColourFloat> Hash for ColourNode<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::LinearRgb(s)
+            | Self::EncodedRgb(s)
+            | Self::Hsv(s)
+            | Self::Hsl(s)
+            | Self::YCbCr(s) => s.hash(state),
+            Self::CieXyz(ill)
+            | Self::CieXyy(ill)
+            | Self::CieUcs(ill)
+            | Self::CieLab(ill)
+            | Self::CieLchab(ill)
+            | Self::CieLuv(ill)
+            | Self::CieLchuv(ill)
+            | Self::Lms(ill) => ill.hash(state),
+            Self::Oklab | Self::Oklch => {}
+            Self::Custom(name) => name.hash(state),
+        }
+    }
+}
+
+impl<T: ColourFloat> fmt::Display for ColourNode<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LinearRgb(space) => {
-                if space.transfer().is_linear() {
+                if space.transfer::<T>().is_linear() {
                     write!(formatter, "{space} (Linear)")
                 } else {
                     write!(formatter, "Linear {space}")
@@ -207,7 +263,7 @@ impl fmt::Display for ColourNode {
     }
 }
 
-impl FromStr for ColourNode {
+impl<T: ColourFloat> FromStr for ColourNode<T> {
     type Err = ColourError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -225,14 +281,14 @@ impl FromStr for ColourNode {
             return Ok(Self::LinearRgb(space));
         }
         if let Ok(space) = RgbSpace::from_str(trimmed) {
-            return Ok(if space.transfer().is_linear() {
+            return Ok(if space.transfer::<T>().is_linear() {
                 Self::LinearRgb(space)
             } else {
                 Self::EncodedRgb(space)
             });
         }
 
-        if let Some((prefix, ill)) = split_illuminant_suffix(trimmed) {
+        if let Some((prefix, ill)) = split_illuminant_suffix::<T>(trimmed) {
             return match prefix.as_str() {
                 "ciexyz" | "xyz" => Ok(Self::CieXyz(ill)),
                 "ciexyy" | "xyy" => Ok(Self::CieXyy(ill)),
@@ -266,14 +322,14 @@ impl FromStr for ColourNode {
     }
 }
 
-fn split_illuminant_suffix(input: &str) -> Option<(String, Illuminant)> {
+fn split_illuminant_suffix<T: ColourFloat>(input: &str) -> Option<(String, Illuminant<T>)> {
     let open = input.rfind('(')?;
     let close = input.rfind(')')?;
     if close <= open {
         return None;
     }
     let ill_str = input[open + 1..close].trim();
-    let ill = Illuminant::from_str(ill_str).ok()?;
+    let ill = Illuminant::<T>::from_str(ill_str).ok()?;
     let prefix = input[..open]
         .trim()
         .to_ascii_lowercase()
@@ -283,27 +339,27 @@ fn split_illuminant_suffix(input: &str) -> Option<(String, Illuminant)> {
 
 /// Classification of a single conversion edge in [`ConversionPlan`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StepKind {
+pub enum StepKind<T: ColourFloat = f64> {
     /// Identity no-op.
     Identity,
     /// Linear 3x3 matrix transformation (eligible for consecutive matrix
     /// fusion).
-    LinearMatrix(Mat3),
+    LinearMatrix(Mat3<T>),
     /// Linear 3x3 chromatic adaptation transform (eligible for fusion).
     ChromaticAdaptation {
         /// Source illuminant.
-        source: Illuminant,
+        source: Illuminant<T>,
         /// Target illuminant.
-        target: Illuminant,
+        target: Illuminant<T>,
         /// Chromatic adaptation method.
         cat: ChromaticAdaptationTransform,
         /// Resolved 3x3 adaptation matrix.
-        matrix: Mat3,
+        matrix: Mat3<T>,
     },
     /// Non-linear OETF decoding (encoded -> linear).
-    TransferDecode(TransferFunction),
+    TransferDecode(TransferFunction<T>),
     /// Non-linear OETF encoding (linear -> encoded).
-    TransferEncode(TransferFunction),
+    TransferEncode(TransferFunction<T>),
     /// General non-linear model transform (Lab, Oklab, HSV, etc.).
     NonLinear,
     /// User-registered custom non-linear transform.
@@ -312,11 +368,11 @@ pub enum StepKind {
 
 /// Metadata describing one logical hop along a [`ConversionPlan`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct ConversionStep {
+pub struct ConversionStep<T: ColourFloat = f64> {
     /// Source node for this hop.
-    pub source: ColourNode,
+    pub source: ColourNode<T>,
     /// Target node for this hop.
-    pub target: ColourNode,
+    pub target: ColourNode<T>,
     /// Canonical function identifier (e.g. `RGB_to_XYZ`, `XYZ_to_Lab`).
     pub function_name: String,
     /// Concise label used on Mermaid / DOT / box-flow edges.
@@ -324,45 +380,45 @@ pub struct ConversionStep {
     /// Detailed human-readable description of the operation.
     pub description: String,
     /// Mathematical classification of this hop.
-    pub kind: StepKind,
+    pub kind: StepKind<T>,
 }
 
 /// Contiguous run of two or more linear 3x3 steps collapsed into a single 3x3
 /// matrix during plan compilation.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FusionGroup {
+pub struct FusionGroup<T = f64> {
     /// Inclusive index of the first logical [`ConversionStep`] in this group.
     pub start_step: usize,
     /// Inclusive index of the last logical [`ConversionStep`] in this group.
     pub end_step: usize,
     /// Combined 3x3 matrix (`M_{end} * ... * M_{start}`).
-    pub matrix: Mat3,
+    pub matrix: Mat3<T>,
 }
 
 #[derive(Clone)]
-enum EdgeOp {
-    Matrix(Mat3),
-    Fn(TransformFn),
+enum EdgeOp<T> {
+    Matrix(Mat3<T>),
+    Fn(TransformFn<T>),
 }
 
 #[derive(Clone)]
-struct GraphEdge {
-    target: ColourNode,
+struct GraphEdge<T: ColourFloat> {
+    target: ColourNode<T>,
     function_name: String,
     label: String,
     description: String,
     cost: u32,
-    kind: StepKind,
-    op: EdgeOp,
+    kind: StepKind<T>,
+    op: EdgeOp<T>,
 }
 
 #[derive(Clone)]
-enum CompiledStage {
-    Matrix(Mat3),
-    Fn(TransformFn),
+enum CompiledStage<T> {
+    Matrix(Mat3<T>),
+    Fn(TransformFn<T>),
 }
 
-impl fmt::Debug for CompiledStage {
+impl<T: ColourFloat> fmt::Debug for CompiledStage<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Matrix(m) => formatter.debug_tuple("Matrix").field(m).finish(),
@@ -379,7 +435,7 @@ impl fmt::Debug for CompiledStage {
 /// ```
 /// use fornax_colour::{ColourNode, ConversionGraph, RouteFormat};
 ///
-/// let graph = ConversionGraph::new();
+/// let graph = ConversionGraph::<f64>::new();
 /// let plan = graph.plan(&ColourNode::prophoto_rgb(), &ColourNode::srgb())?;
 /// let route = plan.format_route(RouteFormat::Short);
 /// assert!(route.contains("ProPhoto RGB"));
@@ -387,13 +443,13 @@ impl fmt::Debug for CompiledStage {
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
 #[derive(Clone)]
-pub struct ConversionGraph {
+pub struct ConversionGraph<T: ColourFloat = f64> {
     cat: ChromaticAdaptationTransform,
-    adjacency: HashMap<ColourNode, Vec<GraphEdge>>,
-    nodes: Vec<ColourNode>,
+    adjacency: HashMap<ColourNode<T>, Vec<GraphEdge<T>>>,
+    nodes: Vec<ColourNode<T>>,
 }
 
-impl fmt::Debug for ConversionGraph {
+impl<T: ColourFloat> fmt::Debug for ConversionGraph<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ConversionGraph")
@@ -404,20 +460,20 @@ impl fmt::Debug for ConversionGraph {
     }
 }
 
-impl Default for ConversionGraph {
+impl<T: ColourFloat> Default for ConversionGraph<T> {
     fn default() -> Self { Self::new() }
 }
 
-impl ConversionGraph {
+impl<T: ColourFloat> ConversionGraph<T> {
     /// Builds the default automatic conversion graph using Bradford chromatic
-    /// adaptation.
+    /// adaptation in precision `T`.
     ///
     /// # Examples
     ///
     /// ```
     /// use fornax_colour::ConversionGraph;
     ///
-    /// let graph = ConversionGraph::new();
+    /// let graph = ConversionGraph::<f64>::new();
     /// assert!(graph.edge_count() > 0);
     /// ```
     pub fn new() -> Self { Self::with_cat(ChromaticAdaptationTransform::Bradford) }
@@ -434,7 +490,7 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::{ChromaticAdaptationTransform, ConversionGraph};
     ///
-    /// let graph = ConversionGraph::with_cat(ChromaticAdaptationTransform::Cat16);
+    /// let graph = ConversionGraph::<f64>::with_cat(ChromaticAdaptationTransform::Cat16);
     /// assert_eq!(graph.cat(), ChromaticAdaptationTransform::Cat16);
     /// ```
     pub fn with_cat(cat: ChromaticAdaptationTransform) -> Self {
@@ -451,7 +507,7 @@ impl ConversionGraph {
     pub const fn cat(&self) -> ChromaticAdaptationTransform { self.cat }
 
     /// Returns all registered nodes in deterministic insertion order.
-    pub fn nodes(&self) -> &[ColourNode] { &self.nodes }
+    pub fn nodes(&self) -> &[ColourNode<T>] { &self.nodes }
 
     /// Returns the total number of directed edges in the graph.
     pub fn edge_count(&self) -> usize { self.adjacency.values().map(Vec::len).sum() }
@@ -477,7 +533,7 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::{ColourNode, ConversionGraph, IDENTITY_MAT3};
     ///
-    /// let mut graph = ConversionGraph::new();
+    /// let mut graph = ConversionGraph::<f64>::new();
     /// let cam = ColourNode::custom("CameraRaw");
     /// graph.add_linear_conversion(
     ///     cam.clone(),
@@ -495,13 +551,13 @@ impl ConversionGraph {
     #[allow(clippy::too_many_arguments)]
     pub fn add_linear_conversion(
         &mut self,
-        source: ColourNode,
-        target: ColourNode,
+        source: ColourNode<T>,
+        target: ColourNode<T>,
         function_name: impl Into<String>,
         label: impl Into<String>,
         description: impl Into<String>,
         cost: u32,
-        matrix: Mat3,
+        matrix: Mat3<T>,
     ) {
         self.insert_edge(
             source,
@@ -528,7 +584,7 @@ impl ConversionGraph {
     /// * `label` - Short edge label for diagrams.
     /// * `description` - Detailed step description.
     /// * `cost` - Dijkstra routing cost (standard edges use `10`).
-    /// * `func` - Pure transformation function `Fn(Vec3) -> Vec3 + Send +
+    /// * `func` - Pure transformation function `Fn(Vec3<T>) -> Vec3<T> + Send +
     ///   Sync`.
     ///
     /// # Examples
@@ -536,7 +592,7 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::{ColourNode, ConversionGraph};
     ///
-    /// let mut graph = ConversionGraph::new();
+    /// let mut graph = ConversionGraph::<f64>::new();
     /// let custom = ColourNode::custom("HalfSrgb");
     /// graph.add_conversion(
     ///     ColourNode::srgb(),
@@ -554,15 +610,15 @@ impl ConversionGraph {
     #[allow(clippy::too_many_arguments)]
     pub fn add_conversion<F>(
         &mut self,
-        source: ColourNode,
-        target: ColourNode,
+        source: ColourNode<T>,
+        target: ColourNode<T>,
         function_name: impl Into<String>,
         label: impl Into<String>,
         description: impl Into<String>,
         cost: u32,
         func: F,
     ) where
-        F: Fn(Vec3) -> Vec3 + Send + Sync + 'static,
+        F: Fn(Vec3<T>) -> Vec3<T> + Send + Sync + 'static,
     {
         self.insert_edge(
             source,
@@ -602,10 +658,10 @@ impl ConversionGraph {
     ///     ColourNode, ConversionGraph, Illuminant, RgbColourspaceSpec, RgbSpace, TransferFunction,
     /// };
     ///
-    /// let mut graph = ConversionGraph::new();
+    /// let mut graph = ConversionGraph::<f64>::new();
     /// let spec = RgbColourspaceSpec::new(
     ///     "CustomGamma22",
-    ///     RgbSpace::Srgb.primaries(),
+    ///     RgbSpace::Srgb.primaries::<f64>(),
     ///     Illuminant::D65,
     ///     TransferFunction::Gamma(2.2),
     /// )?;
@@ -616,8 +672,8 @@ impl ConversionGraph {
     /// ```
     pub fn register_rgb_space(
         &mut self,
-        spec: RgbColourspaceSpec,
-    ) -> Result<(ColourNode, ColourNode), ColourError> {
+        spec: RgbColourspaceSpec<T>,
+    ) -> Result<(ColourNode<T>, ColourNode<T>), ColourError> {
         let lin = ColourNode::Custom(format!("Linear {}", spec.name));
         let enc = if spec.transfer.is_linear() {
             lin.clone()
@@ -639,12 +695,13 @@ impl ConversionGraph {
             10,
             spec.matrix_rgb_to_xyz,
         );
+        let desc_to_lin = format!("Convert {xyz_node} to linear {}", spec.name);
         self.add_linear_conversion(
-            xyz_node.clone(),
+            xyz_node,
             lin.clone(),
             "XYZ_to_RGB",
             format!("{} NPM^-1", spec.name),
-            format!("Convert {xyz_node} to linear {}", spec.name),
+            desc_to_lin,
             10,
             spec.matrix_xyz_to_rgb,
         );
@@ -702,16 +759,16 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::{ColourNode, ConversionGraph};
     ///
-    /// let graph = ConversionGraph::new();
+    /// let graph = ConversionGraph::<f64>::new();
     /// let plan = graph.plan(&ColourNode::srgb(), &ColourNode::lab_d65())?;
     /// assert!(!plan.steps().is_empty());
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
     pub fn plan(
         &self,
-        source: &ColourNode,
-        target: &ColourNode,
-    ) -> Result<ConversionPlan, ColourError> {
+        source: &ColourNode<T>,
+        target: &ColourNode<T>,
+    ) -> Result<ConversionPlan<T>, ColourError> {
         if !self.adjacency.contains_key(source) || !self.adjacency.contains_key(target) {
             return Err(ColourError::NoConversionPath {
                 source: source.to_string().into(),
@@ -729,8 +786,8 @@ impl ConversionGraph {
             });
         }
 
-        let mut dist: HashMap<&ColourNode, u32> = HashMap::new();
-        let mut prev: HashMap<&ColourNode, (&ColourNode, usize)> = HashMap::new();
+        let mut dist: HashMap<&ColourNode<T>, u32> = HashMap::new();
+        let mut prev: HashMap<&ColourNode<T>, (&ColourNode<T>, usize)> = HashMap::new();
         let mut heap = BinaryHeap::new();
 
         dist.insert(source, 0);
@@ -781,7 +838,7 @@ impl ConversionGraph {
         }
         rev_hops.reverse();
 
-        let steps: Vec<ConversionStep> = rev_hops
+        let steps: Vec<ConversionStep<T>> = rev_hops
             .iter()
             .map(|(src, edge)| ConversionStep {
                 source: (*src).clone(),
@@ -817,14 +874,14 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::ConversionGraph;
     ///
-    /// let graph = ConversionGraph::new();
+    /// let graph = ConversionGraph::<f64>::new();
     /// let plan = graph.plan_str("sRGB", "Oklab")?;
     /// assert_eq!(plan.target().to_string(), "Oklab");
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
-    pub fn plan_str(&self, source: &str, target: &str) -> Result<ConversionPlan, ColourError> {
-        let src = ColourNode::from_str(source)?;
-        let dst = ColourNode::from_str(target)?;
+    pub fn plan_str(&self, source: &str, target: &str) -> Result<ConversionPlan<T>, ColourError> {
+        let src = ColourNode::<T>::from_str(source)?;
+        let dst = ColourNode::<T>::from_str(target)?;
         self.plan(&src, &dst)
     }
 
@@ -840,17 +897,17 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::{ColourNode, ConversionGraph};
     ///
-    /// let graph = ConversionGraph::new();
+    /// let graph = ConversionGraph::<f64>::new();
     /// let lab = graph.convert([1.0, 1.0, 1.0], &ColourNode::srgb(), &ColourNode::lab_d65())?;
     /// assert!((lab[0] - 100.0).abs() < 1e-4);
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
     pub fn convert(
         &self,
-        value: Vec3,
-        source: &ColourNode,
-        target: &ColourNode,
-    ) -> Result<Vec3, ColourError> {
+        value: Vec3<T>,
+        source: &ColourNode<T>,
+        target: &ColourNode<T>,
+    ) -> Result<Vec3<T>, ColourError> {
         Ok(self.plan(source, target)?.convert(value))
     }
 
@@ -861,7 +918,7 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::ConversionGraph;
     ///
-    /// let mermaid = ConversionGraph::new().to_mermaid();
+    /// let mermaid = ConversionGraph::<f64>::new().to_mermaid();
     /// assert!(mermaid.starts_with("flowchart LR"));
     /// ```
     pub fn to_mermaid(&self) -> String { format_graph_mermaid(self) }
@@ -873,12 +930,12 @@ impl ConversionGraph {
     /// ```
     /// use fornax_colour::ConversionGraph;
     ///
-    /// let dot = ConversionGraph::new().to_dot();
+    /// let dot = ConversionGraph::<f64>::new().to_dot();
     /// assert!(dot.starts_with("digraph colour_conversion_graph"));
     /// ```
     pub fn to_dot(&self) -> String { format_graph_dot(self) }
 
-    pub(crate) fn raw_edges(&self) -> Vec<(ColourNode, ColourNode, &str)> {
+    pub(crate) fn raw_edges(&self) -> Vec<(ColourNode<T>, ColourNode<T>, &str)> {
         let mut out = Vec::new();
         for node in &self.nodes {
             if let Some(edges) = self.adjacency.get(node) {
@@ -890,14 +947,14 @@ impl ConversionGraph {
         out
     }
 
-    fn ensure_node(&mut self, node: ColourNode) {
+    fn ensure_node(&mut self, node: ColourNode<T>) {
         if !self.adjacency.contains_key(&node) {
             self.nodes.push(node.clone());
             self.adjacency.insert(node, Vec::new());
         }
     }
 
-    fn insert_edge(&mut self, source: ColourNode, edge: GraphEdge) {
+    fn insert_edge(&mut self, source: ColourNode<T>, edge: GraphEdge<T>) {
         self.ensure_node(source.clone());
         self.ensure_node(edge.target.clone());
         self.adjacency
@@ -908,10 +965,10 @@ impl ConversionGraph {
 
     fn register_xyz_links_to_standard(
         &mut self,
-        custom_ill: Illuminant,
+        custom_ill: Illuminant<T>,
     ) -> Result<(), ColourError> {
         let custom_xyz = ColourNode::CieXyz(custom_ill);
-        for std_ill in Illuminant::STANDARD {
+        for std_ill in Illuminant::<T>::STANDARD {
             let std_xyz = ColourNode::CieXyz(std_ill);
             let fwd = matrix_chromatic_adaptation(custom_ill.xyz(), std_ill.xyz(), self.cat)?;
             let rev = matrix_chromatic_adaptation(std_ill.xyz(), custom_ill.xyz(), self.cat)?;
@@ -961,8 +1018,8 @@ impl ConversionGraph {
 
     fn populate_defaults(&mut self) {
         // 1. Chromatic adaptation edges between all standard illuminants.
-        for (i, &w1) in Illuminant::STANDARD.iter().enumerate() {
-            for &w2 in Illuminant::STANDARD.iter().skip(i + 1) {
+        for (i, &w1) in Illuminant::<T>::STANDARD.iter().enumerate() {
+            for &w2 in Illuminant::<T>::STANDARD.iter().skip(i + 1) {
                 let n1 = ColourNode::CieXyz(w1);
                 let n2 = ColourNode::CieXyz(w2);
                 let m12 = matrix_chromatic_adaptation(w1.xyz(), w2.xyz(), self.cat)
@@ -1014,7 +1071,7 @@ impl ConversionGraph {
         }
 
         // 2. CIE and LMS models per standard illuminant.
-        for &ill in &Illuminant::STANDARD {
+        for &ill in &Illuminant::<T>::STANDARD {
             let xyz_node = ColourNode::CieXyz(ill);
             let wp_xy = ill.xy();
             let wp_xyz = ill.xyz();
@@ -1183,7 +1240,7 @@ impl ConversionGraph {
 
             // XYZ <-> LMS (linear matrix using graph CAT)
             let lms_node = ColourNode::Lms(ill);
-            let cat_mat = self.cat.matrix();
+            let cat_mat = self.cat.matrix::<T>();
             let cat_inv = mat3_inv(&cat_mat).expect("built-in CAT matrix is invertible");
             let cat = self.cat;
             self.insert_edge(
@@ -1267,8 +1324,8 @@ impl ConversionGraph {
         for &space in &RgbSpace::ALL {
             let lin = ColourNode::LinearRgb(space);
             let xyz_node = ColourNode::CieXyz(space.whitepoint());
-            let npm = space.matrix_rgb_to_xyz();
-            let npm_inv = space.matrix_xyz_to_rgb();
+            let npm = space.matrix_rgb_to_xyz::<T>();
+            let npm_inv = space.matrix_xyz_to_rgb::<T>();
 
             self.insert_edge(
                 lin.clone(),
@@ -1296,7 +1353,7 @@ impl ConversionGraph {
                 },
             );
 
-            let tf = space.transfer();
+            let tf = space.transfer::<T>();
             let rgb_model_anchor = if tf.is_linear() {
                 lin.clone()
             } else {
@@ -1328,7 +1385,6 @@ impl ConversionGraph {
                 enc
             };
 
-            // Encoded (or linear-native) RGB <-> HSV / HSL / YCbCr
             let hsv = ColourNode::Hsv(space);
             self.insert_edge(
                 rgb_model_anchor.clone(),
@@ -1382,7 +1438,7 @@ impl ConversionGraph {
             );
 
             let ycbcr = ColourNode::YCbCr(space);
-            let weights = match space {
+            let weights: YCbCrWeights<T> = match space {
                 RgbSpace::Bt2020 => YCbCrWeights::Bt2020,
                 _ => YCbCrWeights::Bt709,
             };
@@ -1412,20 +1468,23 @@ impl ConversionGraph {
             );
         }
 
-        // Suppress unused helper warnings when only some helpers are used
-        // directly.
-        let _ = (xyz_to_lms, lms_to_xyz);
+        let _ = (xyz_to_lms::<T>, lms_to_xyz::<T>);
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct QueueState<'a> {
+struct QueueState<'a, T> {
     cost: u32,
     hops: u32,
-    node: &'a ColourNode,
+    node: &'a ColourNode<T>,
 }
 
-impl Ord for QueueState<'_> {
+impl<T: PartialEq> Eq for QueueState<'_, T> {}
+
+impl<T: PartialEq> PartialEq for QueueState<'_, T> {
+    fn eq(&self, other: &Self) -> bool { self.cost == other.cost && self.hops == other.hops }
+}
+
+impl<T: PartialEq> Ord for QueueState<'_, T> {
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .cost
@@ -1434,14 +1493,16 @@ impl Ord for QueueState<'_> {
     }
 }
 
-impl PartialOrd for QueueState<'_> {
+impl<T: PartialEq> PartialOrd for QueueState<'_, T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
 
-fn compile_stages(hops: &[(&ColourNode, &GraphEdge)]) -> (Vec<CompiledStage>, Vec<FusionGroup>) {
+fn compile_stages<T: ColourFloat>(
+    hops: &[(&ColourNode<T>, &GraphEdge<T>)],
+) -> (Vec<CompiledStage<T>>, Vec<FusionGroup<T>>) {
     let mut stages = Vec::new();
     let mut fusion_groups = Vec::new();
-    let mut pending_matrix: Option<(usize, usize, Mat3)> = None;
+    let mut pending_matrix: Option<(usize, usize, Mat3<T>)> = None;
 
     for (idx, (_, edge)) in hops.iter().enumerate() {
         match &edge.op {
@@ -1484,7 +1545,8 @@ fn compile_stages(hops: &[(&ColourNode, &GraphEdge)]) -> (Vec<CompiledStage>, Ve
 /// Compiled colour conversion route produced by [`ConversionGraph::plan`].
 ///
 /// Stores both the logical [`ConversionStep`] sequence (for route printing)
-/// and the fused execution stages (for fast pixel/slice/image conversion).
+/// and the fused execution stages (for fast pixel/slice/image conversion in
+/// precision `T`).
 ///
 /// # Examples
 ///
@@ -1497,49 +1559,62 @@ fn compile_stages(hops: &[(&ColourNode, &GraphEdge)]) -> (Vec<CompiledStage>, Ve
 /// assert!(p.format_route(RouteFormat::Short).contains("ACEScg"));
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-#[derive(Clone, Debug)]
-pub struct ConversionPlan {
-    source: ColourNode,
-    target: ColourNode,
-    steps: Vec<ConversionStep>,
-    fusion_groups: Vec<FusionGroup>,
-    stages: Vec<CompiledStage>,
+#[derive(Clone)]
+pub struct ConversionPlan<T: ColourFloat = f64> {
+    source: ColourNode<T>,
+    target: ColourNode<T>,
+    steps: Vec<ConversionStep<T>>,
+    fusion_groups: Vec<FusionGroup<T>>,
+    stages: Vec<CompiledStage<T>>,
 }
 
-impl ConversionPlan {
+impl<T: ColourFloat> fmt::Debug for ConversionPlan<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConversionPlan")
+            .field("source", &self.source)
+            .field("target", &self.target)
+            .field("steps", &self.steps)
+            .field("fusion_groups", &self.fusion_groups)
+            .field("stages", &self.stages)
+            .finish()
+    }
+}
+
+impl<T: ColourFloat> ConversionPlan<T> {
     /// Returns the source [`ColourNode`].
-    pub const fn source(&self) -> &ColourNode { &self.source }
+    pub const fn source(&self) -> &ColourNode<T> { &self.source }
 
     /// Returns the target [`ColourNode`].
-    pub const fn target(&self) -> &ColourNode { &self.target }
+    pub const fn target(&self) -> &ColourNode<T> { &self.target }
 
     /// Returns the ordered logical conversion steps along this route.
-    pub fn steps(&self) -> &[ConversionStep] { &self.steps }
+    pub fn steps(&self) -> &[ConversionStep<T>] { &self.steps }
 
     /// Returns the fused 3x3 linear matrix groups detected in this route.
-    pub fn fusion_groups(&self) -> &[FusionGroup] { &self.fusion_groups }
+    pub fn fusion_groups(&self) -> &[FusionGroup<T>] { &self.fusion_groups }
 
     /// Returns `true` when `source == target` and no operations are required.
     pub fn is_identity(&self) -> bool { self.steps.is_empty() }
 
     /// Returns the single 3x3 matrix if the entire route reduces to a purely
-    /// linear 3x3 transform (or [`IDENTITY_MAT3`] if `is_identity()`).
+    /// linear 3x3 transform (or [`identity_mat3()`] if `is_identity()`).
     ///
     /// # Examples
     ///
     /// ```
-    /// use fornax_colour::{ColourNode, plan};
+    /// use fornax_colour::{ColourNode, RgbSpace, plan};
     ///
     /// let p = plan(
-    ///     &ColourNode::LinearRgb(fornax_colour::RgbSpace::ProPhotoRgb),
+    ///     &ColourNode::LinearRgb(RgbSpace::ProPhotoRgb),
     ///     &ColourNode::linear_srgb(),
     /// )?;
     /// assert!(p.fused_matrix().is_some());
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
-    pub fn fused_matrix(&self) -> Option<Mat3> {
+    pub fn fused_matrix(&self) -> Option<Mat3<T>> {
         if self.stages.is_empty() {
-            return Some(IDENTITY_MAT3);
+            return Some(identity_mat3());
         }
         if self.stages.len() == 1
             && let CompiledStage::Matrix(m) = self.stages[0]
@@ -1549,7 +1624,8 @@ impl ConversionPlan {
         None
     }
 
-    /// Converts a single `f64` 3-channel colour vector along this plan.
+    /// Converts a single 3-channel colour vector in precision `T` along this
+    /// plan.
     ///
     /// # Examples
     ///
@@ -1564,7 +1640,7 @@ impl ConversionPlan {
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
     #[inline]
-    pub fn convert(&self, mut value: Vec3) -> Vec3 {
+    pub fn convert(&self, mut value: Vec3<T>) -> Vec3<T> {
         for stage in &self.stages {
             value = match stage {
                 CompiledStage::Matrix(m) => mat3_mul_vec3(m, value),
@@ -1574,29 +1650,9 @@ impl ConversionPlan {
         value
     }
 
-    /// Converts a single `f32` 3-channel colour vector along this plan.
+    /// Converts an interleaved 3-channel slice in precision `T` in place.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fornax_colour::{ColourNode, plan};
-    ///
-    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
-    /// let lin = p.convert_f32([1.0, 0.0, 0.0]);
-    /// assert!((lin[0] - 1.0).abs() < 1e-6);
-    /// # Ok::<(), fornax_colour::ColourError>(())
-    /// ```
-    #[inline]
-    pub fn convert_f32(&self, value: [f32; 3]) -> [f32; 3] {
-        let out = self.convert([
-            f64::from(value[0]),
-            f64::from(value[1]),
-            f64::from(value[2]),
-        ]);
-        [out[0] as f32, out[1] as f32, out[2] as f32]
-    }
-
-    /// Converts an interleaved `f64` 3-channel slice in place.
+    /// Uses a fast fused 3x3 matrix loop when [`Self::fused_matrix`] is `Some`.
     ///
     /// # Errors
     ///
@@ -1605,15 +1661,15 @@ impl ConversionPlan {
     /// # Examples
     ///
     /// ```
-    /// use fornax_colour::{ColourNode, plan};
+    /// use fornax_colour::{ColourNode, plan_as};
     ///
-    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
-    /// let mut buf = [1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0];
-    /// p.convert_slice_f64(&mut buf)?;
-    /// assert!((buf[0] - 1.0).abs() < 1e-12);
+    /// let p = plan_as::<f32>(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    /// let mut buf = [1.0_f32, 0.5, 0.0];
+    /// p.convert_slice(&mut buf)?;
+    /// assert!(buf[1] < 0.5);
     /// # Ok::<(), fornax_colour::ColourError>(())
     /// ```
-    pub fn convert_slice_f64(&self, samples: &mut [f64]) -> Result<(), ColourError> {
+    pub fn convert_slice(&self, samples: &mut [T]) -> Result<(), ColourError> {
         if !samples.len().is_multiple_of(3) {
             return Err(ColourError::InvalidSliceLength { len: samples.len() });
         }
@@ -1622,7 +1678,7 @@ impl ConversionPlan {
         }
 
         if let Some(m) = self.fused_matrix() {
-            apply_matrix_slice_f64(&m, samples);
+            apply_matrix_slice(&m, samples);
             return Ok(());
         }
 
@@ -1646,74 +1702,13 @@ impl ConversionPlan {
         Ok(())
     }
 
-    /// Converts an interleaved `f32` 3-channel slice in place.
-    ///
-    /// Uses a fast direct `f32` 3x3 matrix loop when [`Self::fused_matrix`] is
-    /// `Some`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ColourError::InvalidSliceLength`] if `samples.len() % 3 != 0`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fornax_colour::{ColourNode, plan};
-    ///
-    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
-    /// let mut buf = [1.0_f32, 0.5, 0.0];
-    /// p.convert_slice_f32(&mut buf)?;
-    /// assert!(buf[1] < 0.5);
-    /// # Ok::<(), fornax_colour::ColourError>(())
-    /// ```
-    pub fn convert_slice_f32(&self, samples: &mut [f32]) -> Result<(), ColourError> {
-        if !samples.len().is_multiple_of(3) {
-            return Err(ColourError::InvalidSliceLength { len: samples.len() });
-        }
-        if self.is_identity() {
-            return Ok(());
-        }
-
-        if let Some(m) = self.fused_matrix() {
-            let mf = [
-                [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
-                [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
-                [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
-            ];
-            apply_matrix_slice_f32(&mf, samples);
-            return Ok(());
-        }
-
-        #[cfg(feature = "parallel")]
-        if samples.len() >= 12_288 {
-            samples.par_chunks_mut(3).for_each(|px| {
-                let out = self.convert_f32([px[0], px[1], px[2]]);
-                px[0] = out[0];
-                px[1] = out[1];
-                px[2] = out[2];
-            });
-            return Ok(());
-        }
-
-        for px in samples.as_chunks_mut::<3>().0 {
-            let out = self.convert_f32([px[0], px[1], px[2]]);
-            px[0] = out[0];
-            px[1] = out[1];
-            px[2] = out[2];
-        }
-        Ok(())
-    }
-
-    /// Converts an [`RgbImage<f32>`](fornax_core::RgbImage) in place.
+    /// Converts an [`RgbImage<T>`](fornax_core::RgbImage) in place.
     #[cfg(feature = "image")]
-    pub fn convert_rgb_image_f32(&self, image: &mut fornax_core::RgbImage<f32>) {
-        let _ = self.convert_slice_f32(image.as_mut());
-    }
-
-    /// Converts an [`RgbImage<f64>`](fornax_core::RgbImage) in place.
-    #[cfg(feature = "image")]
-    pub fn convert_rgb_image_f64(&self, image: &mut fornax_core::RgbImage<f64>) {
-        let _ = self.convert_slice_f64(image.as_mut());
+    pub fn convert_rgb_image(&self, image: &mut fornax_core::RgbImage<T>)
+    where
+        T: image::Primitive,
+    {
+        let _ = self.convert_slice(image.as_mut());
     }
 
     /// Formats this conversion route in the requested [`RouteFormat`].
@@ -1761,13 +1756,129 @@ impl ConversionPlan {
     }
 }
 
-impl fmt::Display for ConversionPlan {
+impl ConversionPlan<f64> {
+    /// Converts a single `f32` 3-channel colour vector along this `f64` plan.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fornax_colour::{ColourNode, plan};
+    ///
+    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    /// let lin = p.convert_f32([1.0, 0.0, 0.0]);
+    /// assert!((lin[0] - 1.0).abs() < 1e-6);
+    /// # Ok::<(), fornax_colour::ColourError>(())
+    /// ```
+    #[inline]
+    pub fn convert_f32(&self, value: [f32; 3]) -> [f32; 3] {
+        let out = self.convert([
+            f64::from(value[0]),
+            f64::from(value[1]),
+            f64::from(value[2]),
+        ]);
+        [out[0] as f32, out[1] as f32, out[2] as f32]
+    }
+
+    /// Converts an interleaved `f64` 3-channel slice in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ColourError::InvalidSliceLength`] if `samples.len() % 3 != 0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fornax_colour::{ColourNode, plan};
+    ///
+    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    /// let mut buf = [1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0];
+    /// p.convert_slice_f64(&mut buf)?;
+    /// assert!((buf[0] - 1.0).abs() < 1e-12);
+    /// # Ok::<(), fornax_colour::ColourError>(())
+    /// ```
+    pub fn convert_slice_f64(&self, samples: &mut [f64]) -> Result<(), ColourError> {
+        self.convert_slice(samples)
+    }
+
+    /// Converts an interleaved `f32` 3-channel slice in place using this `f64`
+    /// plan.
+    ///
+    /// Uses a fast direct `f32` 3x3 matrix loop when [`Self::fused_matrix`] is
+    /// `Some`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ColourError::InvalidSliceLength`] if `samples.len() % 3 != 0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fornax_colour::{ColourNode, plan};
+    ///
+    /// let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    /// let mut buf = [1.0_f32, 0.5, 0.0];
+    /// p.convert_slice_f32(&mut buf)?;
+    /// assert!(buf[1] < 0.5);
+    /// # Ok::<(), fornax_colour::ColourError>(())
+    /// ```
+    pub fn convert_slice_f32(&self, samples: &mut [f32]) -> Result<(), ColourError> {
+        if !samples.len().is_multiple_of(3) {
+            return Err(ColourError::InvalidSliceLength { len: samples.len() });
+        }
+        if self.is_identity() {
+            return Ok(());
+        }
+
+        if let Some(m) = self.fused_matrix() {
+            let mf = [
+                [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
+                [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
+                [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
+            ];
+            apply_matrix_slice(&mf, samples);
+            return Ok(());
+        }
+
+        #[cfg(feature = "parallel")]
+        if samples.len() >= 12_288 {
+            samples.par_chunks_mut(3).for_each(|px| {
+                let out = self.convert_f32([px[0], px[1], px[2]]);
+                px[0] = out[0];
+                px[1] = out[1];
+                px[2] = out[2];
+            });
+            return Ok(());
+        }
+
+        for px in samples.as_chunks_mut::<3>().0 {
+            let out = self.convert_f32([px[0], px[1], px[2]]);
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        }
+        Ok(())
+    }
+
+    /// Converts an [`RgbImage<f32>`](fornax_core::RgbImage) in place.
+    #[cfg(feature = "image")]
+    pub fn convert_rgb_image_f32(&self, image: &mut fornax_core::RgbImage<f32>) {
+        let _ = self.convert_slice_f32(image.as_mut());
+    }
+
+    /// Converts an [`RgbImage<f64>`](fornax_core::RgbImage) in place.
+    #[cfg(feature = "image")]
+    pub fn convert_rgb_image_f64(&self, image: &mut fornax_core::RgbImage<f64>) {
+        let _ = self.convert_slice_f64(image.as_mut());
+    }
+}
+
+impl<T: ColourFloat> fmt::Display for ConversionPlan<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.describe_short())
     }
 }
 
-fn apply_matrix_slice_f64(m: &Mat3, samples: &mut [f64]) {
+fn apply_matrix_slice<T: ColourFloat>(m: &Mat3<T>, samples: &mut [T]) {
     #[cfg(feature = "parallel")]
     if samples.len() >= 12_288 {
         samples.par_chunks_mut(3).for_each(|px| {
@@ -1784,29 +1895,5 @@ fn apply_matrix_slice_f64(m: &Mat3, samples: &mut [f64]) {
         px[0] = out[0];
         px[1] = out[1];
         px[2] = out[2];
-    }
-}
-
-fn apply_matrix_slice_f32(m: &[[f32; 3]; 3], samples: &mut [f32]) {
-    #[cfg(feature = "parallel")]
-    if samples.len() >= 12_288 {
-        samples.par_chunks_mut(3).for_each(|px| {
-            let r = m[0][0] * px[0] + m[0][1] * px[1] + m[0][2] * px[2];
-            let g = m[1][0] * px[0] + m[1][1] * px[1] + m[1][2] * px[2];
-            let b = m[2][0] * px[0] + m[2][1] * px[1] + m[2][2] * px[2];
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-        });
-        return;
-    }
-
-    for px in samples.as_chunks_mut::<3>().0 {
-        let r = m[0][0] * px[0] + m[0][1] * px[1] + m[0][2] * px[2];
-        let g = m[1][0] * px[0] + m[1][1] * px[1] + m[1][2] * px[2];
-        let b = m[2][0] * px[0] + m[2][1] * px[1] + m[2][2] * px[2];
-        px[0] = r;
-        px[1] = g;
-        px[2] = b;
     }
 }

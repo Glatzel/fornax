@@ -1,20 +1,21 @@
 use fornax_colour::{
-    ChromaticAdaptationTransform, Chromaticity, ColourError, ColourNode, ConversionGraph,
-    Illuminant, MermaidDirection, MermaidOptions, RgbColourspaceSpec, RgbSpace, RouteFormat,
-    TransferFunction, Vec3, YCbCrWeights, chromatic_adaptation, delta_e_cie1976, delta_e_cie2000,
-    describe_conversion_path, describe_conversion_path_str, hsl_to_rgb, hsv_to_rgb, lab_to_lchab,
-    lab_to_xyz, lchab_to_lab, lchuv_to_luv, lms_to_xyz, luv_to_lchuv, luv_to_xyz,
-    mat3_is_approx_identity, mat3_mul, mat3_mul_vec3, oklab_to_oklch, oklab_to_xyz, oklch_to_oklab,
-    plan, rgb_to_hsl, rgb_to_hsv, rgb_to_xyz, rgb_to_ycbcr, ucs_to_xyz, xyy_to_xyz, xyz_to_lab,
-    xyz_to_lms, xyz_to_luv, xyz_to_oklab, xyz_to_ucs, xyz_to_xyy, ycbcr_to_rgb,
+    ChromaticAdaptationTransform, Chromaticity, ColourError, ColourFloat, ColourNode,
+    ConversionGraph, Illuminant, MermaidDirection, MermaidOptions, RgbColourspaceSpec, RgbSpace,
+    RouteFormat, TransferFunction, Vec3, YCbCrWeights, chromatic_adaptation, convert_as,
+    delta_e_cie1976, delta_e_cie2000, describe_conversion_path, describe_conversion_path_str,
+    hsl_to_rgb, hsv_to_rgb, lab_to_lchab, lab_to_xyz, lchab_to_lab, lchuv_to_luv, lms_to_xyz,
+    luv_to_lchuv, luv_to_xyz, mat3_is_approx_identity, mat3_mul, mat3_mul_vec3, oklab_to_oklch,
+    oklab_to_xyz, oklch_to_oklab, plan, plan_as, rgb_to_hsl, rgb_to_hsv, rgb_to_xyz, rgb_to_ycbcr,
+    ucs_to_xyz, xyy_to_xyz, xyz_to_lab, xyz_to_lms, xyz_to_luv, xyz_to_oklab, xyz_to_ucs,
+    xyz_to_xyy, ycbcr_to_rgb,
 };
 
-fn assert_vec3_close(actual: Vec3, expected: Vec3, tol: f64) {
+fn assert_vec3_close<T: ColourFloat>(actual: Vec3<T>, expected: Vec3<T>, tol: f64) {
     for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+        let diff = (a.to_f64() - e.to_f64()).abs();
         assert!(
-            (a - e).abs() < tol,
-            "channel {i}: actual={actual:?}, expected={expected:?}, diff={}",
-            (a - e).abs()
+            diff < tol,
+            "channel {i}: actual={actual:?}, expected={expected:?}, diff={diff}"
         );
     }
 }
@@ -22,22 +23,22 @@ fn assert_vec3_close(actual: Vec3, expected: Vec3, tol: f64) {
 #[test]
 fn all_rgb_spaces_preserve_whitepoint_and_invert_cleanly() {
     for space in RgbSpace::ALL {
-        let npm = space.matrix_rgb_to_xyz();
-        let inv = space.matrix_xyz_to_rgb();
+        let npm = space.matrix_rgb_to_xyz::<f64>();
+        let inv = space.matrix_xyz_to_rgb::<f64>();
         assert!(
             mat3_is_approx_identity(&mat3_mul(&npm, &inv), 1e-12),
             "{space} NPM * NPM^-1 is not identity"
         );
         let white = mat3_mul_vec3(&npm, [1.0, 1.0, 1.0]);
-        assert_vec3_close(white, space.whitepoint().xyz(), 1e-12);
+        assert_vec3_close(white, space.whitepoint::<f64>().xyz(), 1e-12);
     }
 }
 
 #[test]
 fn all_cats_preserve_whitepoints_and_round_trip() -> mischief::Result<()> {
     let sample = [0.25, 0.40, 0.15];
-    let d65 = Illuminant::D65.xyz();
-    let d50 = Illuminant::D50.xyz();
+    let d65 = Illuminant::<f64>::D65.xyz();
+    let d50 = Illuminant::<f64>::D50.xyz();
 
     for cat in ChromaticAdaptationTransform::ALL {
         let adapted_white = chromatic_adaptation(d65, d65, d50, cat)?;
@@ -100,7 +101,7 @@ fn golden_colour_science_reference_vectors() {
     assert_vec3_close(xyz_red, [0.4123908, 0.2126390, 0.0193308], 1e-6);
 
     // sRGB white [1, 1, 1] -> CIE Lab (D65) & Oklab
-    let d65 = Illuminant::D65.xyz();
+    let d65 = Illuminant::<f64>::D65.xyz();
     let lab_white = xyz_to_lab(d65, d65);
     assert_vec3_close(lab_white, [100.0, 0.0, 0.0], 1e-6);
 
@@ -119,8 +120,8 @@ fn golden_colour_science_reference_vectors() {
 
 #[test]
 fn non_rgb_models_round_trip() -> mischief::Result<()> {
-    let wp_xy = Illuminant::D65.xy();
-    let wp_xyz = Illuminant::D65.xyz();
+    let wp_xy = Illuminant::<f64>::D65.xy();
+    let wp_xyz = Illuminant::<f64>::D65.xyz();
     let xyz = [0.28, 0.35, 0.42];
     let rgb = [0.2, 0.6, 0.8];
 
@@ -239,7 +240,7 @@ fn route_formats_render_cleanly() -> mischief::Result<()> {
     assert!(id_plan.format_route(RouteFormat::Mermaid).contains("n0"));
 
     // Whole graph export & string convenience API
-    let graph = ConversionGraph::new();
+    let graph = ConversionGraph::<f64>::new();
     assert!(graph.to_mermaid().starts_with("flowchart LR"));
     assert!(
         graph
@@ -260,7 +261,7 @@ fn route_formats_render_cleanly() -> mischief::Result<()> {
 
 #[test]
 fn custom_registration_and_error_cases() -> mischief::Result<()> {
-    let mut graph = ConversionGraph::new();
+    let mut graph = ConversionGraph::<f64>::new();
     let spec = RgbColourspaceSpec::new(
         "StudioRGB",
         [
@@ -286,10 +287,44 @@ fn custom_registration_and_error_cases() -> mischief::Result<()> {
 }
 
 #[test]
+fn generic_f32_and_f64_graphs_agree_end_to_end() -> mischief::Result<()> {
+    let p32 = plan_as::<f32>(&ColourNode::prophoto_rgb(), &ColourNode::oklch())?;
+    let p64 = plan_as::<f64>(&ColourNode::prophoto_rgb(), &ColourNode::oklch())?;
+
+    let out32 = p32.convert([0.4_f32, 0.6, 0.2]);
+    let out64 = p64.convert([0.4_f64, 0.6, 0.2]);
+    for i in 0..3 {
+        assert!(
+            (f64::from(out32[i]) - out64[i]).abs() < 1e-4,
+            "channel {i}: f32={} vs f64={}",
+            out32[i],
+            out64[i]
+        );
+    }
+
+    let lab32 = convert_as::<f32>(
+        [1.0_f32, 1.0, 1.0],
+        &ColourNode::srgb(),
+        &ColourNode::lab_d65(),
+    )?;
+    assert_vec3_close(lab32, [100.0_f32, 0.0, 0.0], 1e-3);
+
+    let mut slice32 = [0.25_f32, 0.5, 0.75, 1.0, 0.0, 0.0];
+    p32.convert_slice(&mut slice32)?;
+    assert!(slice32.iter().all(|v| v.is_finite()));
+
+    assert_eq!(
+        p32.format_route(RouteFormat::Short),
+        p64.format_route(RouteFormat::Short)
+    );
+    Ok(())
+}
+
+#[test]
 fn slice_conversion_and_length_validation() -> mischief::Result<()> {
     let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
     let mut f64_buf = [0.0, 0.5, 1.0, 1.0, 0.5, 0.0];
-    p.convert_slice_f64(&mut f64_buf)?;
+    p.convert_slice(&mut f64_buf)?;
     assert!((f64_buf[1] - TransferFunction::Srgb.decode(0.5)).abs() < 1e-12);
 
     let mut f32_buf = [0.0_f32, 0.5, 1.0];
@@ -307,11 +342,17 @@ fn slice_conversion_and_length_validation() -> mischief::Result<()> {
 fn rgb_image_conversion_works() -> mischief::Result<()> {
     use fornax_core::RgbImage;
 
-    let p = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
-    let mut img = RgbImage::<f32>::from_raw(2, 1, vec![0.5, 0.5, 0.5, 1.0, 0.0, 0.0]).unwrap();
-    p.convert_rgb_image_f32(&mut img);
-    let expected = TransferFunction::Srgb.decode(0.5) as f32;
-    assert!((img.as_raw()[0] - expected).abs() < 1e-6);
-    assert!((img.as_raw()[3] - 1.0).abs() < 1e-6);
+    let p32 = plan_as::<f32>(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    let mut img32 = RgbImage::<f32>::from_raw(2, 1, vec![0.5, 0.5, 0.5, 1.0, 0.0, 0.0]).unwrap();
+    p32.convert_rgb_image(&mut img32);
+    let expected32 = TransferFunction::Srgb.decode(0.5_f32);
+    assert!((img32.as_raw()[0] - expected32).abs() < 1e-6);
+    assert!((img32.as_raw()[3] - 1.0).abs() < 1e-6);
+
+    let p64 = plan(&ColourNode::srgb(), &ColourNode::linear_srgb())?;
+    let mut img64 = RgbImage::<f64>::from_raw(1, 1, vec![0.5, 0.5, 0.5]).unwrap();
+    p64.convert_rgb_image(&mut img64);
+    let expected64 = TransferFunction::Srgb.decode(0.5_f64);
+    assert!((img64.as_raw()[0] - expected64).abs() < 1e-12);
     Ok(())
 }

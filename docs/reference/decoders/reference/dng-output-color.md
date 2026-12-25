@@ -53,6 +53,7 @@ output color is requested.
 
 The constants use Bradford chromatic adaptation from D50 XYZ to D65 or D60
 where the target's native white point requires it. `fornax-raw` delegates
-D50 XYZ-to-output transforms, Bradford chromatic adaptation, and CCT/xy
-conversions to `fornax-colour` (which derives Normalised Primary Matrices
-and CAT matrices in `f64` from the published primaries and white points).
+D50 XYZ-to-output transforms in `postprocessor.rs` to `fornax-colour`
+(which derives Normalised Primary Matrices and CAT matrices in `f64` from
+the published primaries and white points), while `metadata.rs` preserves
+the exact DNG specification `ColorCalibration` constants and math.

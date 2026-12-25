@@ -2,8 +2,8 @@
 
 #[cfg(feature = "colour")]
 pub use fornax_colour::{
-    ChromaticAdaptationTransform, ColourNode, ConversionGraph, ConversionPlan, Illuminant,
-    MermaidDirection, MermaidOptions, RgbSpace, RouteFormat,
+    ChromaticAdaptationTransform, ColourFloat, ColourNode, ConversionGraph, ConversionPlan,
+    Illuminant, MermaidDirection, MermaidOptions, RgbSpace, RouteFormat,
 };
 pub use fornax_core::{MonoImage, MultiPlaneImage, Rect, RgbImage, RgbaImage, UvImage};
 pub use fornax_io::{ByteOrder, ByteSource};

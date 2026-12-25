@@ -2,15 +2,35 @@
 
 use crate::error::ColourError;
 use crate::illuminant::Chromaticity;
+use crate::scalar::ColourFloat;
 
 /// A 3-channel colour vector (`[R, G, B]`, `[X, Y, Z]`, `[L*, a*, b*]`, etc.).
-pub type Vec3 = [f64; 3];
+pub type Vec3<T = f64> = [T; 3];
 
 /// A row-major 3x3 colour transformation matrix.
-pub type Mat3 = [[f64; 3]; 3];
+pub type Mat3<T = f64> = [[T; 3]; 3];
 
-/// The 3x3 identity matrix.
-pub const IDENTITY_MAT3: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// The `f64` 3x3 identity matrix.
+pub const IDENTITY_MAT3: Mat3<f64> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Returns the 3x3 identity matrix in scalar precision `T`.
+///
+/// # Examples
+///
+/// ```
+/// use fornax_colour::identity_mat3;
+///
+/// let id: [[f32; 3]; 3] = identity_mat3::<f32>();
+/// assert_eq!(id[0][0], 1.0_f32);
+/// ```
+#[inline]
+pub const fn identity_mat3<T: ColourFloat>() -> Mat3<T> {
+    [
+        [T::ONE, T::ZERO, T::ZERO],
+        [T::ZERO, T::ONE, T::ZERO],
+        [T::ZERO, T::ZERO, T::ONE],
+    ]
+}
 
 /// Multiplies two row-major 3x3 matrices (`left * right`).
 ///
@@ -32,8 +52,8 @@ pub const IDENTITY_MAT3: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.
 /// assert_eq!(mat3_mul(&a, &IDENTITY_MAT3), a);
 /// ```
 #[inline]
-pub fn mat3_mul(left: &Mat3, right: &Mat3) -> Mat3 {
-    let mut out = [[0.0_f64; 3]; 3];
+pub fn mat3_mul<T: ColourFloat>(left: &Mat3<T>, right: &Mat3<T>) -> Mat3<T> {
+    let mut out = [[T::ZERO; 3]; 3];
     for (row, out_row) in out.iter_mut().enumerate() {
         for (col, slot) in out_row.iter_mut().enumerate() {
             *slot = left[row][0] * right[0][col]
@@ -65,7 +85,7 @@ pub fn mat3_mul(left: &Mat3, right: &Mat3) -> Mat3 {
 /// assert_eq!(mat3_mul_vec3(&scale, [1.0, 4.0, 2.0]), [2.0, 2.0, 6.0]);
 /// ```
 #[inline]
-pub fn mat3_mul_vec3(mat: &Mat3, vec: Vec3) -> Vec3 {
+pub fn mat3_mul_vec3<T: ColourFloat>(mat: &Mat3<T>, vec: Vec3<T>) -> Vec3<T> {
     [
         mat[0][0] * vec[0] + mat[0][1] * vec[1] + mat[0][2] * vec[2],
         mat[1][0] * vec[0] + mat[1][1] * vec[1] + mat[1][2] * vec[2],
@@ -94,11 +114,11 @@ pub fn mat3_mul_vec3(mat: &Mat3, vec: Vec3) -> Vec3 {
 /// );
 /// ```
 #[inline]
-pub const fn mat3_diag(diag: Vec3) -> Mat3 {
+pub const fn mat3_diag<T: ColourFloat>(diag: Vec3<T>) -> Mat3<T> {
     [
-        [diag[0], 0.0, 0.0],
-        [0.0, diag[1], 0.0],
-        [0.0, 0.0, diag[2]],
+        [diag[0], T::ZERO, T::ZERO],
+        [T::ZERO, diag[1], T::ZERO],
+        [T::ZERO, T::ZERO, diag[2]],
     ]
 }
 
@@ -115,7 +135,7 @@ pub const fn mat3_diag(diag: Vec3) -> Mat3 {
 /// # Errors
 ///
 /// Returns [`ColourError::SingularMatrix`] if `mat` has non-finite entries or
-/// `|det(mat)| < 1e-12`.
+/// `|det(mat)| < T::EPSILON_DET`.
 ///
 /// # Examples
 ///
@@ -126,19 +146,19 @@ pub const fn mat3_diag(diag: Vec3) -> Mat3 {
 /// assert_eq!(inv, IDENTITY_MAT3);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-pub fn mat3_inv(mat: &Mat3) -> Result<Mat3, ColourError> {
+pub fn mat3_inv<T: ColourFloat>(mat: &Mat3<T>) -> Result<Mat3<T>, ColourError> {
     let c00 = mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1];
     let c01 = mat[1][2] * mat[2][0] - mat[1][0] * mat[2][2];
     let c02 = mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0];
     let det = mat[0][0] * c00 + mat[0][1] * c01 + mat[0][2] * c02;
 
-    if !det.is_finite() || det.abs() < 1e-12 {
+    if !det.is_finite() || det.abs() < T::EPSILON_DET {
         return Err(ColourError::SingularMatrix(
-            format!("determinant {det:.3e} is singular or non-finite").into(),
+            format!("determinant {:.3e} is singular or non-finite", det.to_f64()).into(),
         ));
     }
 
-    let inv_det = 1.0 / det;
+    let inv_det = T::ONE / det;
     Ok([
         [
             c00 * inv_det,
@@ -158,8 +178,8 @@ pub fn mat3_inv(mat: &Mat3) -> Result<Mat3, ColourError> {
     ])
 }
 
-/// Checks whether `mat` is element-wise within `tolerance` of
-/// [`IDENTITY_MAT3`].
+/// Checks whether `mat` is element-wise within `tolerance` of the identity
+/// matrix.
 ///
 /// # Arguments
 ///
@@ -178,10 +198,10 @@ pub fn mat3_inv(mat: &Mat3) -> Result<Mat3, ColourError> {
 ///
 /// assert!(mat3_is_approx_identity(&IDENTITY_MAT3, 1e-12));
 /// ```
-pub fn mat3_is_approx_identity(mat: &Mat3, tolerance: f64) -> bool {
+pub fn mat3_is_approx_identity<T: ColourFloat>(mat: &Mat3<T>, tolerance: T) -> bool {
     for (r, row) in mat.iter().enumerate() {
         for (c, &val) in row.iter().enumerate() {
-            let expected = if r == c { 1.0 } else { 0.0 };
+            let expected = if r == c { T::ONE } else { T::ZERO };
             if (val - expected).abs() > tolerance {
                 return false;
             }
@@ -206,13 +226,13 @@ pub fn mat3_is_approx_identity(mat: &Mat3, tolerance: f64) -> bool {
 /// ```
 /// use fornax_colour::spow;
 ///
-/// assert!((spow(-4.0, 0.5) + 2.0).abs() < 1e-12);
-/// assert!((spow(4.0, 0.5) - 2.0).abs() < 1e-12);
+/// assert!((spow(-4.0_f64, 0.5) + 2.0).abs() < 1e-12);
+/// assert!((spow(4.0_f64, 0.5) - 2.0).abs() < 1e-12);
 /// ```
 #[inline]
-pub fn spow(x: f64, p: f64) -> f64 {
-    if x == 0.0 {
-        0.0
+pub fn spow<T: ColourFloat>(x: T, p: T) -> T {
+    if x == T::ZERO {
+        T::ZERO
     } else {
         x.signum() * x.abs().powf(p)
     }
@@ -248,7 +268,7 @@ pub fn spow(x: f64, p: f64) -> f64 {
 /// use fornax_colour::{Chromaticity, Illuminant, mat3_mul_vec3, normalised_primary_matrix};
 ///
 /// let srgb_primaries = [
-///     Chromaticity::new(0.64, 0.33)?,
+///     Chromaticity::new(0.64_f64, 0.33)?,
 ///     Chromaticity::new(0.30, 0.60)?,
 ///     Chromaticity::new(0.15, 0.06)?,
 /// ];
@@ -257,15 +277,15 @@ pub fn spow(x: f64, p: f64) -> f64 {
 /// assert!((white_xyz[1] - 1.0).abs() < 1e-12);
 /// # Ok::<(), fornax_colour::ColourError>(())
 /// ```
-pub fn normalised_primary_matrix(
-    primaries: [Chromaticity; 3],
-    whitepoint: Chromaticity,
-) -> Result<Mat3, ColourError> {
+pub fn normalised_primary_matrix<T: ColourFloat>(
+    primaries: [Chromaticity<T>; 3],
+    whitepoint: Chromaticity<T>,
+) -> Result<Mat3<T>, ColourError> {
     let [r, g, b] = primaries;
-    let p_mat: Mat3 = [
+    let p_mat: Mat3<T> = [
         [r.x, g.x, b.x],
         [r.y, g.y, b.y],
-        [1.0 - r.x - r.y, 1.0 - g.x - g.y, 1.0 - b.x - b.y],
+        [T::ONE - r.x - r.y, T::ONE - g.x - g.y, T::ONE - b.x - b.y],
     ];
     let p_inv = mat3_inv(&p_mat)?;
     let w_xyz = whitepoint.to_xyz();

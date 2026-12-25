@@ -371,7 +371,7 @@ mod tests {
     };
     use crate::{BayerPattern, MonoImage};
 
-    const D50: [f64; 3] = fornax_colour::Illuminant::D50.xyz();
+    fn d50() -> [f64; 3] { fornax_colour::Illuminant::<f64>::D50.xyz() }
 
     fn metadata(color: RawColorMeta) -> ProcessMetadata {
         ProcessMetadata {
@@ -454,10 +454,11 @@ mod tests {
         for output_color in output_spaces {
             let matrix = xyz_to_output(output_color);
             for (row, expected) in matrix.into_iter().zip([1.0; 3]) {
+                let d50 = d50();
                 let actual = f64::mul_add(
                     row[0],
-                    D50[0],
-                    f64::mul_add(row[1], D50[1], row[2] * D50[2]),
+                    d50[0],
+                    f64::mul_add(row[1], d50[1], row[2] * d50[2]),
                 );
                 assert!(
                     (actual - expected).abs() < 1.0e-6,
@@ -560,7 +561,7 @@ mod tests {
         let output = processor(OutputColorSpace::Xyz).process(gray(), &metadata)?;
         let pixel = output.get_pixel(4, 4);
 
-        for (actual, expected) in pixel.0.into_iter().zip(D50) {
+        for (actual, expected) in pixel.0.into_iter().zip(d50()) {
             assert!(
                 0.1_f64.mul_add(-expected, f64::from(actual)).abs() < 1.0e-5,
                 "{pixel:?}"

@@ -28,3 +28,19 @@ let mermaid = describe_conversion_path(
 println!("{mermaid}");
 # Ok::<(), fornax_colour::ColourError>(())
 ```
+
+### Generic `f32` / `f64` precision
+
+All math, graphs, and plans are generic over `ColourFloat` (`f32` and `f64`, defaulting to `f64`), with constants built from exact `i128` ratios for future `f128` quad precision (see [the reference note](../../docs/reference/colour/fornax-colour.md)):
+
+```rust
+use fornax_colour::{ColourNode, convert_as};
+
+let lab_f32 = convert_as::<f32>(
+    [1.0_f32, 1.0, 1.0],
+    &ColourNode::srgb(),
+    &ColourNode::lab_d65(),
+)?;
+assert!((lab_f32[0] - 100.0).abs() < 1e-3);
+# Ok::<(), fornax_colour::ColourError>(())
+```
