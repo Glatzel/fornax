@@ -936,7 +936,6 @@ dependencies = [
  "fornax-raw",
  "image 0.25.9",
  "mischief",
- "num-traits",
  "rayon",
  "serde",
  "serde_json",
