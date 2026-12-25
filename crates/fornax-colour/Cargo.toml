@@ -18,5 +18,3 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 mischief.workspace = true
-rstest.workspace = true
-serde_json.workspace = true
