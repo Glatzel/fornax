@@ -5,16 +5,17 @@ edition.workspace = true
 
 [features]
 default = ["raw", "tiff-io"]
+colour = ["dep:fornax-colour"]
 metadata-json = ["fornax-raw?/metadata-json"]
 raw = ["dep:fornax-raw"]
-serde = ["dep:serde", "fornax-colour/serde", "fornax-raw?/serde"]
+serde = ["dep:serde", "fornax-colour?/serde", "fornax-raw?/serde"]
 tiff-io = ["dep:fornax-tiff", "fornax-tiff/image-io"]
 zstd = ["fornax-raw?/zstd", "fornax-tiff?/zstd"]
 
 [dependencies]
 fornax-bmff.workspace = true
 fornax-codec.workspace = true
-fornax-colour.workspace = true
+fornax-colour = { workspace = true, optional = true }
 fornax-core.workspace = true
 fornax-io.workspace = true
 fornax-large-alloc.workspace = true

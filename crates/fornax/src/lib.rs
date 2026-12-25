@@ -5,10 +5,11 @@
 //!   operator composition (`.then(...)`, `.tap(...)`) with compile-time
 //!   demosaic, color, and OETF fusion.
 //! - Uniform low-level re-exports: [`io`], [`core`], [`bmff`], [`codec`],
-//!   [`colour`], [`large_alloc`], [`tiff`], and [`raw`].
+//!   `colour` (with `colour` feature), [`large_alloc`], [`tiff`], and [`raw`].
 
 pub use fornax_bmff as bmff;
 pub use fornax_codec as codec;
+#[cfg(feature = "colour")]
 pub use fornax_colour as colour;
 pub use fornax_core as core;
 pub use fornax_io as io;

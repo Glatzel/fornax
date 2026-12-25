@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+#[cfg(feature = "colour")]
 use fornax_colour::{ColourNode, ConversionGraph, ConversionPlan, RouteFormat};
 use fornax_core::RgbImage;
 use fornax_raw::decoder::Decoder;
@@ -25,6 +26,7 @@ pub struct DevelopBuilder {
     white_balance: Option<WhiteSpec>,
     output_color: OutputColorSpace,
     transfer: TransferFunction,
+    #[cfg(feature = "colour")]
     colour_plan: Option<ConversionPlan>,
 }
 
@@ -38,6 +40,7 @@ impl DevelopBuilder {
             white_balance: None,
             output_color: OutputColorSpace::Raw,
             transfer: TransferFunction::Linear,
+            #[cfg(feature = "colour")]
             colour_plan: None,
         })
     }
@@ -68,6 +71,7 @@ impl DevelopBuilder {
 
     /// Routes camera output through CIE XYZ (D50 PCS) into any `fornax-colour`
     /// target node on the default [`ConversionGraph`].
+    #[cfg(feature = "colour")]
     pub fn colour_target(mut self, target: &ColourNode) -> Result<Self, Error> {
         let plan = fornax_colour::plan(&ColourNode::xyz_d50(), target)?;
         self.output_color = OutputColorSpace::Xyz;
@@ -78,6 +82,7 @@ impl DevelopBuilder {
 
     /// Routes camera output through CIE XYZ (D50 PCS) into any `fornax-colour`
     /// target node using a custom [`ConversionGraph`].
+    #[cfg(feature = "colour")]
     pub fn colour_target_with(
         mut self,
         graph: &ConversionGraph,
@@ -92,16 +97,19 @@ impl DevelopBuilder {
 
     /// Attaches an explicit [`ConversionPlan`] applied after `output_color`
     /// and before `transfer`.
+    #[cfg(feature = "colour")]
     pub fn colour_plan(mut self, plan: ConversionPlan) -> Self {
         self.colour_plan = Some(plan);
         self
     }
 
     /// Returns the attached [`ConversionPlan`], if any.
+    #[cfg(feature = "colour")]
     pub const fn active_colour_plan(&self) -> Option<&ConversionPlan> { self.colour_plan.as_ref() }
 
     /// Formats the attached [`ConversionPlan`] route in `format`, or `None` if
     /// no `fornax-colour` plan is attached.
+    #[cfg(feature = "colour")]
     pub fn colour_route(&self, format: RouteFormat) -> Option<String> {
         self.colour_plan.as_ref().map(|p| p.format_route(format))
     }
@@ -122,12 +130,14 @@ impl DevelopBuilder {
         )
         .cast::<T>()?;
         let transfer = self.transfer;
+        #[cfg(feature = "colour")]
         let colour_plan = self.colour_plan;
         let plan = self
             .demosaic
             .demosaic(normalized.image(), meta.bayer_pattern)?;
         let rgb = plan.render_with(|row| {
             op.apply_row(row);
+            #[cfg(feature = "colour")]
             if let Some(ref cp) = colour_plan {
                 apply_colour_plan_row(cp, row);
             }
@@ -158,6 +168,7 @@ impl DevelopBuilder {
                 )
                 .cast::<f32>()?;
                 let transfer = self.transfer;
+                #[cfg(feature = "colour")]
                 let colour_plan = self.colour_plan;
                 let (w, h) = normalized.image().dimensions();
                 let len = (w as usize)
@@ -172,6 +183,7 @@ impl DevelopBuilder {
                     .demosaic(normalized.image(), meta.bayer_pattern)?;
                 plan.render_into_mapped(&mut dst, |src, out| {
                     op.apply_row(src);
+                    #[cfg(feature = "colour")]
                     if let Some(ref cp) = colour_plan {
                         let _ = cp.convert_slice_f32(src);
                     }
@@ -195,6 +207,7 @@ impl DevelopBuilder {
                 )
                 .cast::<f32>()?;
                 let transfer = self.transfer;
+                #[cfg(feature = "colour")]
                 let colour_plan = self.colour_plan;
                 let (w, h) = normalized.image().dimensions();
                 let len = (w as usize)
@@ -209,6 +222,7 @@ impl DevelopBuilder {
                     .demosaic(normalized.image(), meta.bayer_pattern)?;
                 plan.render_into_mapped(&mut dst, |src, out| {
                     op.apply_row(src);
+                    #[cfg(feature = "colour")]
                     if let Some(ref cp) = colour_plan {
                         let _ = cp.convert_slice_f32(src);
                     }
@@ -230,6 +244,7 @@ impl DevelopBuilder {
     }
 }
 
+#[cfg(feature = "colour")]
 fn apply_colour_plan_row<T: RawFloat>(plan: &ConversionPlan, row: &mut [T]) {
     for px in row.as_chunks_mut::<3>().0 {
         let Some(r) = num_traits::cast::<T, f64>(px[0]) else {

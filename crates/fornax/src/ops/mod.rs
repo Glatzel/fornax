@@ -131,12 +131,14 @@ where
 
 /// Applies a compiled [`fornax_colour::ConversionPlan`] to an [`RgbImage`] or
 /// fuses it into a pending demosaic pipeline.
+#[cfg(feature = "colour")]
 #[derive(Clone, Debug)]
 pub struct ConvertColour {
     /// Compiled colour conversion plan.
     pub plan: fornax_colour::ConversionPlan,
 }
 
+#[cfg(feature = "colour")]
 impl ConvertColour {
     /// Wraps an existing [`fornax_colour::ConversionPlan`].
     pub const fn new(plan: fornax_colour::ConversionPlan) -> Self { Self { plan } }
@@ -157,8 +159,7 @@ impl ConvertColour {
     }
 
     /// Plans a conversion route from CIE XYZ (D50 PCS, matching
-    /// [`OutputColorSpace::Xyz`](fornax_raw::postprocessor::OutputColorSpace::Xyz))
-    /// to `target`.
+    /// `OutputColorSpace::Xyz`) to `target`.
     pub fn from_xyz_d50(target: &fornax_colour::ColourNode) -> Result<Self, Error> {
         Self::between(&fornax_colour::ColourNode::xyz_d50(), target)
     }
@@ -175,16 +176,19 @@ impl ConvertColour {
     pub fn print_route(&self, format: fornax_colour::RouteFormat) { self.plan.print_route(format); }
 }
 
+#[cfg(feature = "colour")]
 impl IRowOp<f32> for ConvertColour {
     #[inline]
     fn apply_row(&self, row: &mut [f32]) { let _ = self.plan.convert_slice_f32(row); }
 }
 
+#[cfg(feature = "colour")]
 impl IRowOp<f64> for ConvertColour {
     #[inline]
     fn apply_row(&self, row: &mut [f64]) { let _ = self.plan.convert_slice_f64(row); }
 }
 
+#[cfg(feature = "colour")]
 impl<M> IOperator<Frame<RgbImage<f32>, M>> for ConvertColour {
     type Output = Frame<RgbImage<f32>, M>;
     type Error = Error;
@@ -195,6 +199,7 @@ impl<M> IOperator<Frame<RgbImage<f32>, M>> for ConvertColour {
     }
 }
 
+#[cfg(feature = "colour")]
 impl<M> IOperator<Frame<RgbImage<f64>, M>> for ConvertColour {
     type Output = Frame<RgbImage<f64>, M>;
     type Error = Error;
@@ -311,7 +316,9 @@ mod raw_ops {
     use fornax_raw::{CroppedMosaic, NormalizedMosaic, ProcessMetadata, RawFloat, RawMosaic};
     use rayon::prelude::*;
 
-    use super::{ConvertColour, EncodeOetf, IRowOp, IdentityRowOp, MapRows, Quantize, RowOpChain};
+    #[cfg(feature = "colour")]
+    use super::ConvertColour;
+    use super::{EncodeOetf, IRowOp, IdentityRowOp, MapRows, Quantize, RowOpChain};
     use crate::Error;
     use crate::frame::Frame;
     use crate::operator::IOperator;
@@ -738,6 +745,7 @@ mod raw_ops {
         }
     }
 
+    #[cfg(feature = "colour")]
     impl<'a, T: RawFloat, Post> IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>>
         for ConvertColour
     {

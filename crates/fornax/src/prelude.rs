@@ -1,5 +1,6 @@
 //! Ergonomic high-level imports for [`fornax`](crate).
 
+#[cfg(feature = "colour")]
 pub use fornax_colour::{
     ChromaticAdaptationTransform, ColourNode, ConversionGraph, ConversionPlan, Illuminant,
     MermaidDirection, MermaidOptions, RgbSpace, RouteFormat,

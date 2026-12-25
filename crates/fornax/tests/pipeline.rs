@@ -97,6 +97,7 @@ fn develop_builder_and_save_tiff_roundtrip() {
     assert_eq!(rgb16.dimensions(), (48, 48));
 }
 
+#[cfg(feature = "colour")]
 #[test]
 fn convert_colour_operator_transforms_rgb_frame() {
     let op = ops::ConvertColour::between(&ColourNode::srgb(), &ColourNode::oklab()).unwrap();
@@ -109,6 +110,7 @@ fn convert_colour_operator_transforms_rgb_frame() {
     assert!(px[2].abs() < 2e-4);
 }
 
+#[cfg(feature = "colour")]
 #[test]
 fn develop_builder_colour_target_and_route_printing() {
     let dng = NamedTempFile::with_suffix(".dng").unwrap();
@@ -129,6 +131,7 @@ fn develop_builder_colour_target_and_route_printing() {
     assert!(img.as_raw().iter().all(|v| v.is_finite()));
 }
 
+#[cfg(feature = "colour")]
 #[test]
 fn fused_pipeline_with_convert_colour_from_xyz_d50() {
     let dng = NamedTempFile::with_suffix(".dng").unwrap();
