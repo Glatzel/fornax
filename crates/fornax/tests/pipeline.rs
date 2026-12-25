@@ -243,3 +243,191 @@ fn raw_develop_serde_roundtrip() {
     let decoded: RawDevelop = serde_json::from_str(&json).unwrap();
     assert_eq!(preset, decoded);
 }
+
+#[test]
+fn lazy_mosaic_quantize_map_rows_and_buffer_reuse() {
+    let dng = NamedTempFile::with_suffix(".dng").unwrap();
+    write_synthetic_dng(dng.path(), 48, 48);
+
+    // Fused CropCast -> NormalizeLevels == CropCast -> Render ->
+    // NormalizeLevels
+    let fused_norm = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::NormalizeLevels)
+        .apply(dng.path())
+        .unwrap();
+    let two_step_norm = ops::DecodeRaw
+        .then(ops::CropCast::<f32>::new())
+        .then(ops::Render)
+        .then(ops::NormalizeLevels)
+        .apply(dng.path())
+        .unwrap();
+    assert_eq!(fused_norm.data, two_step_norm.data);
+
+    // Fused PendingRgb -> Quantize::u8 / u16 == Render -> Quantize::u8 / u16
+    for algo in [DemosaicAlgorithm::rcd(), DemosaicAlgorithm::Linear] {
+        let fused_u8 = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap()
+            .apply(&ops::Quantize::u8())
+            .unwrap();
+        let unfused_u8 = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap()
+            .apply(&ops::Render)
+            .unwrap()
+            .apply(&ops::Quantize::u8())
+            .unwrap();
+        assert_eq!(fused_u8.data, unfused_u8.data);
+
+        let fused_u16 = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap()
+            .apply(&ops::Quantize::u16())
+            .unwrap();
+        let unfused_u16 = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap()
+            .apply(&ops::Render)
+            .unwrap()
+            .apply(&ops::Quantize::u16())
+            .unwrap();
+        assert_eq!(fused_u16.data, unfused_u16.data);
+
+        // Buffer reuse via PendingRgb::render_into / render_into_u16
+        let mut f32_buf = vec![0.0_f32; 48 * 48 * 3];
+        let pending = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap();
+        pending
+            .data
+            .render_into(&pending.meta, &mut f32_buf)
+            .unwrap();
+
+        let rendered = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap()
+            .apply(&ops::Render)
+            .unwrap();
+        assert_eq!(f32_buf.as_slice(), rendered.data.as_raw().as_slice());
+
+        let mut u16_buf = vec![0_u16; 48 * 48 * 3];
+        let pending_u16 = fused_norm
+            .as_ref()
+            .apply(&ops::Demosaic::new(algo))
+            .unwrap()
+            .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+            .unwrap()
+            .apply(&ops::EncodeOetf::srgb())
+            .unwrap();
+        pending_u16
+            .data
+            .render_into_u16(&pending_u16.meta, &mut u16_buf)
+            .unwrap();
+        assert_eq!(u16_buf.as_slice(), fused_u16.data.as_raw().as_slice());
+    }
+
+    // Order-preserving MapRows: pre-OETF vs post-OETF
+    let scale_fn = |row: &mut [f32]| {
+        for s in row {
+            *s *= 0.5;
+        }
+    };
+    let pre_oetf = fused_norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::MapRows(scale_fn))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap();
+    let post_oetf = fused_norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap()
+        .apply(&ops::MapRows(scale_fn))
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap();
+    assert_ne!(pre_oetf.data, post_oetf.data);
+
+    let unfused_pre = fused_norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .apply(&ops::MapRows(scale_fn))
+        .unwrap()
+        .apply(&ops::EncodeOetf::srgb())
+        .unwrap();
+    for (a, b) in pre_oetf.data.as_raw().iter().zip(unfused_pre.data.as_raw()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    // Unfused WhiteBalance + ColorConvert::with_white_balance parity
+    let custom = WhiteSpec::Cct(5500.0);
+    let fused_wb = fused_norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::WhiteBalance::new(custom))
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb))
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap();
+    let unfused_wb = fused_norm
+        .as_ref()
+        .apply(&ops::Demosaic::rcd())
+        .unwrap()
+        .apply(&ops::WhiteBalance::new(custom))
+        .unwrap()
+        .apply(&ops::Render)
+        .unwrap()
+        .apply(&ops::ColorConvert::to(OutputColorSpace::Srgb).with_white_balance(custom))
+        .unwrap();
+    for (a, b) in fused_wb.data.as_raw().iter().zip(unfused_wb.data.as_raw()) {
+        assert!((a - b).abs() < 1e-5, "fused={a} vs unfused={b}");
+    }
+}

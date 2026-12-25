@@ -350,18 +350,35 @@ impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for AnyDemosaicPlan<'_, T> {
         }
     }
 
-    fn render_with(
+    fn render_into(
         self,
+        dst: &mut [T],
         post: impl Fn(&mut [T]) + Sync,
-    ) -> Result<crate::RgbImage<T>, DemosaicError> {
+    ) -> Result<(), DemosaicError> {
         match self {
-            Self::Linear(l) => l.render_with(post),
-            Self::Ppg(p) => p.render_with(post),
-            Self::Rcd(r) => r.render_with(post),
-            Self::Vng(v) | Self::Vng4(v) => v.render_with(post),
-            Self::Amaze(a) => a.render_with(post),
-            Self::Dht(d) => d.render_with(post),
-            Self::Lmmse(m) => m.render_with(post),
+            Self::Linear(l) => l.render_into(dst, post),
+            Self::Ppg(p) => p.render_into(dst, post),
+            Self::Rcd(r) => r.render_into(dst, post),
+            Self::Vng(v) | Self::Vng4(v) => v.render_into(dst, post),
+            Self::Amaze(a) => a.render_into(dst, post),
+            Self::Dht(d) => d.render_into(dst, post),
+            Self::Lmmse(m) => m.render_into(dst, post),
+        }
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        match self {
+            Self::Linear(l) => l.render_into_mapped(dst, write_segment),
+            Self::Ppg(p) => p.render_into_mapped(dst, write_segment),
+            Self::Rcd(r) => r.render_into_mapped(dst, write_segment),
+            Self::Vng(v) | Self::Vng4(v) => v.render_into_mapped(dst, write_segment),
+            Self::Amaze(a) => a.render_into_mapped(dst, write_segment),
+            Self::Dht(d) => d.render_into_mapped(dst, write_segment),
+            Self::Lmmse(m) => m.render_into_mapped(dst, write_segment),
         }
     }
 }
@@ -532,6 +549,65 @@ mod rust_algorithm_tests {
                         "{algorithm:?} at ({x}, {y})"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_algorithms_match_across_render_sinks() -> mischief::Result<()> {
+        for &(w, h) in &[(20_u32, 20_u32), (21, 21), (47, 53), (150, 130)] {
+            let samples: Vec<f32> = (0..(w * h) as usize)
+                .map(|i| ((i * 17) % 997) as f32 / 997.0 + 0.05)
+                .collect();
+            let image = MonoImage::from_raw(w, h, samples).unwrap();
+            for algorithm in Demosaic::ALL {
+                let via_render = algorithm.demosaic(&image, BayerPattern::RGGB)?.render()?;
+                let via_with = algorithm
+                    .demosaic(&image, BayerPattern::RGGB)?
+                    .render_with(|row| {
+                        for s in row {
+                            *s = *s * 1.5 + 0.1;
+                        }
+                    })?;
+
+                let mut into_buf = vec![0.0_f32; (w * h * 3) as usize];
+                algorithm
+                    .demosaic(&image, BayerPattern::RGGB)?
+                    .render_into(&mut into_buf, |row| {
+                        for s in row {
+                            *s = *s * 1.5 + 0.1;
+                        }
+                    })?;
+                assert_eq!(
+                    into_buf.as_slice(),
+                    via_with.as_raw().as_slice(),
+                    "{algorithm:?} {w}x{h}"
+                );
+
+                let mut mapped_buf = vec![0.0_f32; (w * h * 3) as usize];
+                algorithm
+                    .demosaic(&image, BayerPattern::RGGB)?
+                    .render_into_mapped(&mut mapped_buf, |src, dst| {
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = s * 1.5 + 0.1;
+                        }
+                    })?;
+                assert_eq!(
+                    mapped_buf.as_slice(),
+                    via_with.as_raw().as_slice(),
+                    "{algorithm:?} mapped {w}x{h}"
+                );
+
+                let mut plain_buf = vec![0.0_f32; (w * h * 3) as usize];
+                algorithm
+                    .demosaic(&image, BayerPattern::RGGB)?
+                    .render_into(&mut plain_buf, |_| {})?;
+                assert_eq!(
+                    plain_buf.as_slice(),
+                    via_render.as_raw().as_slice(),
+                    "{algorithm:?} plain {w}x{h}"
+                );
             }
         }
         Ok(())

@@ -12,9 +12,9 @@
 
 use generic_num::num;
 
-use super::protocol::{IDemosaicPlan, render_row_streaming};
+use super::protocol::{IDemosaicPlan, render_row_streaming, render_row_streaming_mapped};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
 
 const TERMS: [[i16; 6]; 64] = [
     [-2, -2, 0, -1, 1, 1],
@@ -165,12 +165,31 @@ pub struct VngPlan<'a, T> {
 impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for VngPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
         render_row_streaming(
             self.width,
             self.height,
+            dst,
             |y0, out| self.fill_rows(y0, out),
             post,
+        )
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        render_row_streaming_mapped(
+            self.width,
+            self.height,
+            dst,
+            |y0, out| self.fill_rows(y0, out),
+            write_segment,
         )
     }
 }

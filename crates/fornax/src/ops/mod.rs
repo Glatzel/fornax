@@ -5,11 +5,85 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use fornax_core::RgbImage;
+use rayon::prelude::*;
 
 use crate::Error;
 use crate::frame::Frame;
 use crate::operator::IOperator;
 use crate::transfer::{TransferFunction, quantize_u8, quantize_u16};
+
+/// Row-level RGB post-processing operation fused into `PendingRgb`
+/// rendering.
+pub trait IRowOp<T>: Sync {
+    /// Applies this operation in place to an interleaved RGB row slice
+    /// (`len % 3 == 0`).
+    fn apply_row(&self, row: &mut [T]);
+}
+
+/// Zero-sized no-op row operation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IdentityRowOp;
+
+impl<T> IRowOp<T> for IdentityRowOp {
+    #[inline(always)]
+    fn apply_row(&self, _row: &mut [T]) {}
+}
+
+/// Static composition of two [`IRowOp`] stages (`first` followed by `second`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowOpChain<A, B> {
+    /// First row operation.
+    pub first: A,
+    /// Second row operation.
+    pub second: B,
+}
+
+impl<T, A: IRowOp<T>, B: IRowOp<T>> IRowOp<T> for RowOpChain<A, B> {
+    #[inline]
+    fn apply_row(&self, row: &mut [T]) {
+        self.first.apply_row(row);
+        self.second.apply_row(row);
+    }
+}
+
+/// Custom row-wise RGB operator that fuses into `PendingRgb` or executes in
+/// parallel on a materialized [`RgbImage`].
+#[derive(Clone, Copy, Debug)]
+pub struct MapRows<F>(pub F);
+
+impl<T, F> IRowOp<T> for MapRows<F>
+where
+    F: Fn(&mut [T]) + Sync,
+{
+    #[inline]
+    fn apply_row(&self, row: &mut [T]) { (self.0)(row); }
+}
+
+impl<T, M, F> IOperator<Frame<RgbImage<T>, M>> for MapRows<F>
+where
+    T: image::Primitive + Send + Sync,
+    F: Fn(&mut [T]) + Sync,
+{
+    type Output = Frame<RgbImage<T>, M>;
+    type Error = Error;
+
+    fn apply(&self, mut frame: Frame<RgbImage<T>, M>) -> Result<Self::Output, Self::Error> {
+        let width = frame.data.width() as usize;
+        let row_stride = width * 3;
+        if row_stride > 0 {
+            frame
+                .data
+                .as_mut()
+                .par_chunks_mut(row_stride * 64)
+                .for_each(|chunk| {
+                    for row in chunk.chunks_exact_mut(row_stride) {
+                        (self.0)(row);
+                    }
+                });
+        }
+        Ok(frame)
+    }
+}
 
 /// Encodes a display transfer function (OETF) onto an [`RgbImage`] or fuses it
 /// into a pending demosaic pipeline.
@@ -32,6 +106,14 @@ impl EncodeOetf {
 
     /// Creates a linear (identity) OETF operator.
     pub const fn linear() -> Self { Self::new(TransferFunction::Linear) }
+}
+
+impl<T> IRowOp<T> for EncodeOetf
+where
+    T: image::Primitive + num_traits::Float + Send + Sync,
+{
+    #[inline]
+    fn apply_row(&self, row: &mut [T]) { self.transfer.encode_slice(row); }
 }
 
 impl<T, M> IOperator<Frame<RgbImage<T>, M>> for EncodeOetf
@@ -153,11 +235,11 @@ mod raw_ops {
     use fornax_raw::{CroppedMosaic, NormalizedMosaic, ProcessMetadata, RawFloat, RawMosaic};
     use rayon::prelude::*;
 
-    use super::EncodeOetf;
+    use super::{EncodeOetf, IRowOp, IdentityRowOp, MapRows, Quantize, RowOpChain};
     use crate::Error;
     use crate::frame::Frame;
     use crate::operator::IOperator;
-    use crate::transfer::TransferFunction;
+    use crate::transfer::{quantize_slice_u8, quantize_slice_u16};
 
     /// Decodes a RAW file from disk into a [`Frame<RawMosaic,
     /// ProcessMetadata>`].
@@ -176,7 +258,16 @@ mod raw_ops {
         }
     }
 
-    /// Crops to the active Bayer region and casts raw samples to `T`.
+    /// Lazy crop-and-cast descriptor produced by [`CropCast`] and fused into
+    /// [`NormalizeLevels`] (via [`RawMosaic::crop_and_normalize`]) or
+    /// materialized by [`Render`].
+    pub struct PendingMosaic<T: RawFloat> {
+        pub(crate) raw: RawMosaic,
+        _marker: PhantomData<T>,
+    }
+
+    /// Crops to the active Bayer region and casts raw samples to `T` (lazily,
+    /// fusing with [`NormalizeLevels`] when chained).
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct CropCast<T: RawFloat>(PhantomData<T>);
 
@@ -186,20 +277,40 @@ mod raw_ops {
     }
 
     impl<T: RawFloat> IOperator<Frame<RawMosaic, ProcessMetadata>> for CropCast<T> {
-        type Output = Frame<CroppedMosaic<T>, ProcessMetadata>;
+        type Output = Frame<PendingMosaic<T>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(&self, frame: Frame<RawMosaic, ProcessMetadata>) -> Result<Self::Output, Error> {
             let (raw, meta) = frame.into_parts();
-            let cropped = raw.crop_and_cast::<T>(meta.active_area)?;
-            Ok(Frame::new(cropped, meta))
+            Ok(Frame::new(
+                PendingMosaic {
+                    raw,
+                    _marker: PhantomData,
+                },
+                meta,
+            ))
         }
     }
 
-    /// Subtracts black levels and normalizes to scene-linear `[0, 1]` scale
-    /// in place.
+    /// Subtracts black levels and normalizes to scene-linear `[0, 1]` scale.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct NormalizeLevels;
+
+    impl<T: RawFloat> IOperator<Frame<PendingMosaic<T>, ProcessMetadata>> for NormalizeLevels {
+        type Output = Frame<NormalizedMosaic<T>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingMosaic<T>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            let normalized = pending
+                .raw
+                .crop_and_normalize::<T>(meta.active_area, &meta.levels)?;
+            Ok(Frame::new(normalized, meta))
+        }
+    }
 
     impl<T: RawFloat> IOperator<Frame<CroppedMosaic<T>, ProcessMetadata>> for NormalizeLevels {
         type Output = Frame<NormalizedMosaic<T>, ProcessMetadata>;
@@ -212,6 +323,20 @@ mod raw_ops {
             let (cropped, meta) = frame.into_parts();
             let normalized = Preprocessor.process(cropped, &meta.levels)?;
             Ok(Frame::new(normalized, meta))
+        }
+    }
+
+    impl<T: RawFloat> IOperator<Frame<PendingMosaic<T>, ProcessMetadata>> for Render {
+        type Output = Frame<CroppedMosaic<T>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingMosaic<T>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            let cropped = pending.raw.crop_and_cast::<T>(meta.active_area)?;
+            Ok(Frame::new(cropped, meta))
         }
     }
 
@@ -233,14 +358,78 @@ mod raw_ops {
     }
 
     /// Lazy RGB pipeline descriptor produced by [`Demosaic`] and refined by
-    /// [`WhiteBalance`], [`ColorConvert`], and [`EncodeOetf`] before
-    /// [`Render`] executes them in one fused pass.
-    pub struct PendingRgb<'a, T: RawFloat> {
+    /// [`WhiteBalance`], [`ColorConvert`], [`MapRows`], and [`EncodeOetf`]
+    /// before [`Render`] or [`Quantize`] executes them in one fused pass.
+    pub struct PendingRgb<'a, T: RawFloat, Post = IdentityRowOp> {
         pub(crate) backing: MosaicBacking<'a, T>,
         pub(crate) demosaic: RawDemosaic,
         pub(crate) white_balance: Option<WhiteSpec>,
         pub(crate) output_color: OutputColorSpace,
-        pub(crate) transfer: TransferFunction,
+        pub(crate) post: Post,
+    }
+
+    impl<'a, T: RawFloat + Send + Sync, Post: IRowOp<T>> PendingRgb<'a, T, Post> {
+        /// Renders this pending pipeline directly into a caller-owned `dst`
+        /// slice (`len == width * height * 3`).
+        pub fn render_into(self, meta: &ProcessMetadata, dst: &mut [T]) -> Result<(), Error> {
+            let op = resolve_color_op(
+                &meta.color_calibration,
+                self.white_balance,
+                self.output_color,
+            )
+            .cast::<T>()?;
+            let post = self.post;
+            let plan = self
+                .demosaic
+                .demosaic(self.backing.as_mosaic().image(), meta.bayer_pattern)?;
+            plan.render_into(dst, |row| {
+                op.apply_row(row);
+                post.apply_row(row);
+            })?;
+            Ok(())
+        }
+
+        /// Renders and quantizes this pending pipeline directly into a
+        /// caller-owned `u8` RGB slice (`len == width * height * 3`).
+        pub fn render_into_u8(self, meta: &ProcessMetadata, dst: &mut [u8]) -> Result<(), Error> {
+            let op = resolve_color_op(
+                &meta.color_calibration,
+                self.white_balance,
+                self.output_color,
+            )
+            .cast::<T>()?;
+            let post = self.post;
+            let plan = self
+                .demosaic
+                .demosaic(self.backing.as_mosaic().image(), meta.bayer_pattern)?;
+            plan.render_into_mapped(dst, |src, out| {
+                op.apply_row(src);
+                post.apply_row(src);
+                quantize_slice_u8(src, out);
+            })?;
+            Ok(())
+        }
+
+        /// Renders and quantizes this pending pipeline directly into a
+        /// caller-owned `u16` RGB slice (`len == width * height * 3`).
+        pub fn render_into_u16(self, meta: &ProcessMetadata, dst: &mut [u16]) -> Result<(), Error> {
+            let op = resolve_color_op(
+                &meta.color_calibration,
+                self.white_balance,
+                self.output_color,
+            )
+            .cast::<T>()?;
+            let post = self.post;
+            let plan = self
+                .demosaic
+                .demosaic(self.backing.as_mosaic().image(), meta.bayer_pattern)?;
+            plan.render_into_mapped(dst, |src, out| {
+                op.apply_row(src);
+                post.apply_row(src);
+                quantize_slice_u16(src, out);
+            })?;
+            Ok(())
+        }
     }
 
     /// Selects a Bayer demosaic algorithm, returning a [`PendingRgb`] frame
@@ -286,7 +475,7 @@ mod raw_ops {
     }
 
     impl<T: RawFloat> IOperator<Frame<NormalizedMosaic<T>, ProcessMetadata>> for Demosaic {
-        type Output = Frame<PendingRgb<'static, T>, ProcessMetadata>;
+        type Output = Frame<PendingRgb<'static, T, IdentityRowOp>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
@@ -300,7 +489,7 @@ mod raw_ops {
                     demosaic: self.algorithm,
                     white_balance: None,
                     output_color: OutputColorSpace::Raw,
-                    transfer: TransferFunction::Linear,
+                    post: IdentityRowOp,
                 },
                 meta,
             ))
@@ -308,7 +497,7 @@ mod raw_ops {
     }
 
     impl<'a, T: RawFloat> IOperator<Frame<&'a NormalizedMosaic<T>, &'a ProcessMetadata>> for Demosaic {
-        type Output = Frame<PendingRgb<'a, T>, ProcessMetadata>;
+        type Output = Frame<PendingRgb<'a, T, IdentityRowOp>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
@@ -322,7 +511,7 @@ mod raw_ops {
                     demosaic: self.algorithm,
                     white_balance: None,
                     output_color: OutputColorSpace::Raw,
-                    transfer: TransferFunction::Linear,
+                    post: IdentityRowOp,
                 },
                 meta.clone(),
             ))
@@ -348,13 +537,15 @@ mod raw_ops {
         pub const fn maybe(spec: Option<WhiteSpec>) -> Self { Self { spec } }
     }
 
-    impl<'a, T: RawFloat> IOperator<Frame<PendingRgb<'a, T>, ProcessMetadata>> for WhiteBalance {
-        type Output = Frame<PendingRgb<'a, T>, ProcessMetadata>;
+    impl<'a, T: RawFloat, Post> IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>>
+        for WhiteBalance
+    {
+        type Output = Frame<PendingRgb<'a, T, Post>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
             &self,
-            mut frame: Frame<PendingRgb<'a, T>, ProcessMetadata>,
+            mut frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
         ) -> Result<Self::Output, Self::Error> {
             frame.data.white_balance = self.spec;
             Ok(frame)
@@ -381,27 +572,46 @@ mod raw_ops {
     }
 
     /// Converts RGB samples to a target [`OutputColorSpace`].
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct ColorConvert {
         /// Target color space.
         pub output_color: OutputColorSpace,
+        /// Optional white-point override used on unfused materialized RGB
+        /// images when a preceding [`WhiteBalance`] used a custom white spec.
+        pub white_balance: Option<WhiteSpec>,
     }
 
     impl ColorConvert {
         /// Creates a color-conversion operator targeting `output_color`.
-        pub const fn to(output_color: OutputColorSpace) -> Self { Self { output_color } }
+        pub const fn to(output_color: OutputColorSpace) -> Self {
+            Self {
+                output_color,
+                white_balance: None,
+            }
+        }
+
+        /// Sets an explicit white-balance reference for unfused conversion.
+        pub const fn with_white_balance(mut self, white_balance: WhiteSpec) -> Self {
+            self.white_balance = Some(white_balance);
+            self
+        }
     }
 
-    impl<'a, T: RawFloat> IOperator<Frame<PendingRgb<'a, T>, ProcessMetadata>> for ColorConvert {
-        type Output = Frame<PendingRgb<'a, T>, ProcessMetadata>;
+    impl<'a, T: RawFloat, Post> IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>>
+        for ColorConvert
+    {
+        type Output = Frame<PendingRgb<'a, T, Post>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
             &self,
-            mut frame: Frame<PendingRgb<'a, T>, ProcessMetadata>,
+            mut frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
         ) -> Result<Self::Output, Self::Error> {
             frame.data.output_color = self.output_color;
+            if self.white_balance.is_some() {
+                frame.data.white_balance = self.white_balance;
+            }
             Ok(frame)
         }
     }
@@ -414,41 +624,85 @@ mod raw_ops {
             &self,
             mut frame: Frame<RgbImage<T>, ProcessMetadata>,
         ) -> Result<Self::Output, Self::Error> {
-            let op =
-                resolve_post_wb_color_op(&frame.meta.color_calibration, None, self.output_color)
-                    .cast::<T>()?;
+            let op = resolve_post_wb_color_op(
+                &frame.meta.color_calibration,
+                self.white_balance,
+                self.output_color,
+            )
+            .cast::<T>()?;
             apply_color_image(&mut frame.data, &op);
             Ok(frame)
         }
     }
 
-    impl<'a, T: RawFloat> IOperator<Frame<PendingRgb<'a, T>, ProcessMetadata>> for EncodeOetf {
-        type Output = Frame<PendingRgb<'a, T>, ProcessMetadata>;
+    impl<'a, T: RawFloat, Post> IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>>
+        for EncodeOetf
+    {
+        type Output = Frame<PendingRgb<'a, T, RowOpChain<Post, EncodeOetf>>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
             &self,
-            mut frame: Frame<PendingRgb<'a, T>, ProcessMetadata>,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
         ) -> Result<Self::Output, Self::Error> {
-            frame.data.transfer = self.transfer;
-            Ok(frame)
+            let (pending, meta) = frame.into_parts();
+            Ok(Frame::new(
+                PendingRgb {
+                    backing: pending.backing,
+                    demosaic: pending.demosaic,
+                    white_balance: pending.white_balance,
+                    output_color: pending.output_color,
+                    post: RowOpChain {
+                        first: pending.post,
+                        second: *self,
+                    },
+                },
+                meta,
+            ))
         }
     }
 
-    /// Materializes a [`PendingRgb`] into one THP-backed [`RgbImage`], fusing
-    /// demosaic + white balance + color matrix + OETF in one parallel pass.
+    impl<'a, T: RawFloat, Post, F: Clone + Fn(&mut [T]) + Sync>
+        IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>> for MapRows<F>
+    {
+        type Output = Frame<PendingRgb<'a, T, RowOpChain<Post, MapRows<F>>>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            Ok(Frame::new(
+                PendingRgb {
+                    backing: pending.backing,
+                    demosaic: pending.demosaic,
+                    white_balance: pending.white_balance,
+                    output_color: pending.output_color,
+                    post: RowOpChain {
+                        first: pending.post,
+                        second: Self(self.0.clone()),
+                    },
+                },
+                meta,
+            ))
+        }
+    }
+
+    /// Materializes a lazy descriptor ([`PendingMosaic`] or [`PendingRgb`])
+    /// into an owned buffer, fusing queued operations in one parallel pass.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct Render;
 
-    impl<'a, T: RawFloat + Send + Sync> IOperator<Frame<PendingRgb<'a, T>, ProcessMetadata>>
-        for Render
+    impl<'a, T: RawFloat + Send + Sync, Post: IRowOp<T>>
+        IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>> for Render
     {
         type Output = Frame<RgbImage<T>, ProcessMetadata>;
         type Error = Error;
 
         fn apply(
             &self,
-            frame: Frame<PendingRgb<'a, T>, ProcessMetadata>,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
         ) -> Result<Self::Output, Self::Error> {
             let (pending, meta) = frame.into_parts();
             let op = resolve_color_op(
@@ -457,14 +711,66 @@ mod raw_ops {
                 pending.output_color,
             )
             .cast::<T>()?;
-            let transfer = pending.transfer;
+            let post = pending.post;
             let plan = pending
                 .demosaic
                 .demosaic(pending.backing.as_mosaic().image(), meta.bayer_pattern)?;
             let rgb = plan.render_with(|row| {
                 op.apply_row(row);
-                transfer.encode_slice(row);
+                post.apply_row(row);
             })?;
+            Ok(Frame::new(rgb, meta))
+        }
+    }
+
+    impl<'a, T: RawFloat + Send + Sync, Post: IRowOp<T>>
+        IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>> for Quantize<u8>
+    {
+        type Output = Frame<RgbImage<u8>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            let (w, h) = pending.backing.as_mosaic().image().dimensions();
+            let len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| Error::InvalidInput("RGB output dimensions overflow".into()))?;
+            let mut dst: Vec<u8> = fornax_large_alloc::zeroed_samples(len).map_err(|e| {
+                Error::InvalidInput(format!("RGB output allocation failed: {e}").into())
+            })?;
+            pending.render_into_u8(&meta, &mut dst)?;
+            let rgb =
+                RgbImage::from_raw(w, h, dst).expect("quantized buffer dimensions match mosaic");
+            Ok(Frame::new(rgb, meta))
+        }
+    }
+
+    impl<'a, T: RawFloat + Send + Sync, Post: IRowOp<T>>
+        IOperator<Frame<PendingRgb<'a, T, Post>, ProcessMetadata>> for Quantize<u16>
+    {
+        type Output = Frame<RgbImage<u16>, ProcessMetadata>;
+        type Error = Error;
+
+        fn apply(
+            &self,
+            frame: Frame<PendingRgb<'a, T, Post>, ProcessMetadata>,
+        ) -> Result<Self::Output, Self::Error> {
+            let (pending, meta) = frame.into_parts();
+            let (w, h) = pending.backing.as_mosaic().image().dimensions();
+            let len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| Error::InvalidInput("RGB output dimensions overflow".into()))?;
+            let mut dst: Vec<u16> = fornax_large_alloc::zeroed_samples(len).map_err(|e| {
+                Error::InvalidInput(format!("RGB output allocation failed: {e}").into())
+            })?;
+            pending.render_into_u16(&meta, &mut dst)?;
+            let rgb =
+                RgbImage::from_raw(w, h, dst).expect("quantized buffer dimensions match mosaic");
             Ok(Frame::new(rgb, meta))
         }
     }
@@ -491,6 +797,6 @@ mod raw_ops {
 
 #[cfg(feature = "raw")]
 pub use raw_ops::{
-    ColorConvert, CropCast, DecodeRaw, Demosaic, MosaicBacking, NormalizeLevels, PendingRgb,
-    Render, WhiteBalance,
+    ColorConvert, CropCast, DecodeRaw, Demosaic, MosaicBacking, NormalizeLevels, PendingMosaic,
+    PendingRgb, Render, WhiteBalance,
 };

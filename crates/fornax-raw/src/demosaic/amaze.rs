@@ -8,11 +8,11 @@ use generic_num::num;
 use rayon::prelude::*;
 
 use super::AmazeOptions;
-use super::buffer::{channel, dense_from_vec};
-use super::numerics::normalization_scale;
-use super::protocol::{IDemosaicPlan, alloc_rgb_thp_vec, apply_post_in_place};
+use super::buffer::channel;
+use super::numerics::normalization_scale_checked;
+use super::protocol::{IDemosaicPlan, TileTarget, split_tile_targets, validate_rgb_dst_len};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
 
 const BORDER: usize = 16;
 const MIN_TILE_SIZE: usize = 2 * BORDER + 4;
@@ -48,19 +48,47 @@ where
 {
     fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
         let width = self.image.width() as usize;
         let height = self.image.height() as usize;
-        let output = run(
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
+        run(
             self.image.as_raw(),
             width,
             height,
             self.pattern,
             self.options.tile_size,
-        )?;
-        let mut image = dense_from_vec(self.image.width(), self.image.height(), output);
-        apply_post_in_place(&mut image, post);
-        Ok(image)
+            dst,
+            |row_buf, row_len, out| {
+                let _ = (row_buf, row_len);
+                post(out);
+            },
+            |row| Some(row),
+        )
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
+        run(
+            self.image.as_raw(),
+            width,
+            height,
+            self.pattern,
+            self.options.tile_size,
+            dst,
+            |row_buf, row_len, out| write_segment(&mut row_buf[..row_len], out),
+            |_| None,
+        )
     }
 }
 
@@ -107,20 +135,6 @@ impl DemosaicAmaze {
                     options.tile_size
                 )
                 .into(),
-            ));
-        }
-
-        let input = image.as_raw();
-        if let Some((index, value)) = input
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, v)| !v.is_finite())
-        {
-            let x = index % width;
-            let y = index / width;
-            return Err(DemosaicError::InvalidInput(
-                format!("non-finite sample {value:?} at ({x}, {y})").into(),
             ));
         }
 
@@ -250,62 +264,54 @@ where
     buf[..len].fill(value);
 }
 
-struct TileOutput<T> {
-    row_start: usize,
-    row_end: usize,
-    col_start: usize,
-    col_end: usize,
-    rgb: Vec<T>,
-}
-
-fn run<T>(
+fn run<T, Out: Send>(
     input: &[T],
     width: usize,
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-) -> Result<Vec<T>, DemosaicError>
+    dst: &mut [Out],
+    emit_row: impl Fn(&mut [T], usize, &mut [Out]) + Sync,
+    direct_row: impl Fn(&mut [Out]) -> Option<&mut [T]> + Sync,
+) -> Result<(), DemosaicError>
 where
     T: RawFloat + Send + Sync,
 {
-    let scale = normalization_scale(input);
+    let scale = normalization_scale_checked(input)?;
     let core_step = tile_size - 2 * BORDER;
-    let origins = tile_origins(width, height, core_step);
-
-    let tiles: Vec<TileOutput<T>> = origins
-        .into_par_iter()
-        .map_init(Workspace::default, |workspace, (row_start, col_start)| {
-            process_tile(
-                input, width, height, pattern, row_start, col_start, core_step, scale, workspace,
-            )
-        })
+    let row_ranges: Vec<(usize, usize)> = (0..height)
+        .step_by(core_step)
+        .map(|y| (y, (y + core_step).min(height)))
         .collect();
+    let col_ranges: Vec<(usize, usize)> = (0..width)
+        .step_by(core_step)
+        .map(|x| (x, (x + core_step).min(width)))
+        .collect();
+    let targets = split_tile_targets(dst, width, &row_ranges, &col_ranges);
 
-    let mut output = alloc_rgb_thp_vec(width as u32, height as u32)?;
-    for tile in tiles {
-        let tile_cols = tile.col_end - tile.col_start;
-        for row in tile.row_start..tile.row_end {
-            let local_row = row - tile.row_start;
-            let src_start = local_row * tile_cols * 3;
-            let src_end = src_start + tile_cols * 3;
-            let dst_start = (row * width + tile.col_start) * 3;
-            let dst_end = dst_start + tile_cols * 3;
-            output[dst_start..dst_end].copy_from_slice(&tile.rgb[src_start..src_end]);
-        }
-    }
+    targets.into_par_iter().for_each_init(
+        || (Workspace::default(), Vec::new()),
+        |(workspace, row_buf), target| {
+            process_tile(
+                input,
+                width,
+                height,
+                pattern,
+                target,
+                core_step,
+                scale,
+                workspace,
+                row_buf,
+                &emit_row,
+                &direct_row,
+            );
+        },
+    );
 
-    // Preserve measured CFA samples bit-exactly.
-    for row in 0..height {
-        for col in 0..width {
-            let measured = input[row * width + col];
-            let c = channel(pattern, col as u32, row as u32);
-            output[(row * width + col) * 3 + c] = measured;
-        }
-    }
-
-    Ok(output)
+    Ok(())
 }
 
+#[cfg(test)]
 fn tile_origins(width: usize, height: usize, core_step: usize) -> Vec<(usize, usize)> {
     let mut origins = Vec::new();
     for row_start in (0..height).step_by(core_step) {
@@ -333,24 +339,26 @@ const fn reflect_index(mut idx: isize, len: usize) -> usize {
     idx as usize
 }
 
-fn process_tile<T>(
+#[allow(clippy::too_many_arguments)]
+fn process_tile<T, Out>(
     input: &[T],
     width: usize,
     height: usize,
     pattern: BayerPattern,
-    row_start: usize,
-    col_start: usize,
-    core_step: usize,
+    mut target: TileTarget<'_, Out>,
+    _core_step: usize,
     scale: T,
     workspace: &mut Workspace<T>,
-) -> TileOutput<T>
-where
+    row_buf: &mut Vec<T>,
+    emit_row: &impl Fn(&mut [T], usize, &mut [Out]),
+    direct_row: &impl Fn(&mut [Out]) -> Option<&mut [T]>,
+) where
     T: RawFloat,
 {
-    let row_end = (row_start + core_step).min(height);
-    let col_end = (col_start + core_step).min(width);
-    let core_h = row_end - row_start;
-    let core_w = col_end - col_start;
+    let row_start = target.row_start;
+    let col_start = target.col_start;
+    let core_h = target.rows.len();
+    let core_w = target.col_end - col_start;
 
     let tile_height = (core_h + 2 * BORDER + (core_h & 1)).max(MIN_TILE_SIZE);
     let tile_width = (core_w + 2 * BORDER + (core_w & 1)).max(MIN_TILE_SIZE);
@@ -373,15 +381,21 @@ where
         }
     }
 
-    let core_len = core_h * core_w * 3;
+    let row_len = core_w * 3;
+    if row_buf.len() < row_len {
+        row_buf.resize(row_len, num!(0.0));
+    }
     if all_zero {
-        return TileOutput {
-            row_start,
-            row_end,
-            col_start,
-            col_end,
-            rgb: vec![num!(0.0); core_len],
-        };
+        for dst_row in target.rows.iter_mut() {
+            if let Some(out_t) = direct_row(dst_row) {
+                out_t.fill(num!(0.0));
+                emit_row(row_buf, row_len, dst_row);
+            } else {
+                row_buf[..row_len].fill(num!(0.0));
+                emit_row(row_buf, row_len, dst_row);
+            }
+        }
+        return;
     }
 
     calculate_gradients(workspace, tile_height, tile_width);
@@ -402,15 +416,28 @@ where
     split_green_differences(workspace, pattern, tile_height, tile_width);
     interpolate_chroma(workspace, tile_height, tile_width, pattern);
 
-    let mut rgb = vec![num!(0.0); core_len];
-    write_tile_rgb(&mut rgb, workspace, core_h, core_w, pattern, scale);
-
-    TileOutput {
-        row_start,
-        row_end,
-        col_start,
-        col_end,
-        rgb,
+    for (ly, dst_row) in target.rows.iter_mut().enumerate() {
+        let global_y = row_start + ly;
+        let input_row = &input[global_y * width + col_start..global_y * width + col_start + core_w];
+        if let Some(out_t) = direct_row(dst_row) {
+            write_tile_rgb_row(
+                out_t, workspace, ly, core_w, global_y, col_start, input_row, pattern, scale,
+            );
+            emit_row(row_buf, row_len, dst_row);
+        } else {
+            write_tile_rgb_row(
+                &mut row_buf[..row_len],
+                workspace,
+                ly,
+                core_w,
+                global_y,
+                col_start,
+                input_row,
+                pattern,
+                scale,
+            );
+            emit_row(row_buf, row_len, dst_row);
+        }
     }
 }
 
@@ -1577,80 +1604,84 @@ fn interpolate_chroma<T>(
     }
 }
 
-fn write_tile_rgb<T>(
+#[allow(clippy::too_many_arguments)]
+fn write_tile_rgb_row<T>(
     output: &mut [T],
     workspace: &Workspace<T>,
-    core_h: usize,
+    ly: usize,
     core_w: usize,
+    global_y: usize,
+    col_start: usize,
+    input_row: &[T],
     pattern: BayerPattern,
     scale: T,
 ) where
     T: RawFloat,
 {
     let ts = workspace.tile_stride;
-    for ly in 0..core_h {
-        let rr = BORDER + ly;
-        for lx in 0..core_w {
-            let cc = BORDER + lx;
-            let index = rr * ts + cc;
-            let pixel = (ly * core_w + lx) * 3;
-            if is_green(pattern, cc, rr) {
-                let w_up = workspace.horizontal_vertical_weight[index - ts];
-                let w_down = workspace.horizontal_vertical_weight[index + ts];
-                let w_left = num!(1.0) - workspace.horizontal_vertical_weight[index - 1];
-                let w_right = num!(1.0) - workspace.horizontal_vertical_weight[index + 1];
-                let denom = w_up + w_down + w_left + w_right;
+    let rr = BORDER + ly;
+    for (lx, &measured) in input_row.iter().enumerate().take(core_w) {
+        let cc = BORDER + lx;
+        let index = rr * ts + cc;
+        let pixel = lx * 3;
+        if is_green(pattern, cc, rr) {
+            let w_up = workspace.horizontal_vertical_weight[index - ts];
+            let w_down = workspace.horizontal_vertical_weight[index + ts];
+            let w_left = num!(1.0) - workspace.horizontal_vertical_weight[index - 1];
+            let w_right = num!(1.0) - workspace.horizontal_vertical_weight[index + 1];
+            let denom = w_up + w_down + w_left + w_right;
 
-                let red_diff = if denom.abs() > workspace.eps {
-                    (w_up * workspace.green_minus_red[index - ts]
-                        + w_right * workspace.green_minus_red[index + 1]
-                        + w_left * workspace.green_minus_red[index - 1]
-                        + w_down * workspace.green_minus_red[index + ts])
-                        / denom
-                } else {
-                    div_exponent(
-                        workspace.green_minus_red[index - ts]
-                            + workspace.green_minus_red[index + 1]
-                            + workspace.green_minus_red[index - 1]
-                            + workspace.green_minus_red[index + ts],
-                        2,
-                    )
-                };
-                let blue_diff = if denom.abs() > workspace.eps {
-                    (w_up * workspace.green_minus_blue[index - ts]
-                        + w_right * workspace.green_minus_blue[index + 1]
-                        + w_left * workspace.green_minus_blue[index - 1]
-                        + w_down * workspace.green_minus_blue[index + ts])
-                        / denom
-                } else {
-                    div_exponent(
-                        workspace.green_minus_blue[index - ts]
-                            + workspace.green_minus_blue[index + 1]
-                            + workspace.green_minus_blue[index - 1]
-                            + workspace.green_minus_blue[index + ts],
-                        2,
-                    )
-                };
-                let green = workspace.cfa[index];
-                output[pixel] = (green - red_diff) * scale;
-                output[pixel + 1] = green * scale;
-                output[pixel + 2] = (green - blue_diff) * scale;
-            } else if matches!(pattern.channel_at(cc as u32, rr as u32), BayerChannel::R) {
-                let red = workspace.cfa[index];
-                let green = red + workspace.green_minus_red[index];
-                let blue = green - workspace.green_minus_blue[index];
-                output[pixel] = red * scale;
-                output[pixel + 1] = green * scale;
-                output[pixel + 2] = blue * scale;
+            let red_diff = if denom.abs() > workspace.eps {
+                (w_up * workspace.green_minus_red[index - ts]
+                    + w_right * workspace.green_minus_red[index + 1]
+                    + w_left * workspace.green_minus_red[index - 1]
+                    + w_down * workspace.green_minus_red[index + ts])
+                    / denom
             } else {
-                let blue = workspace.cfa[index];
-                let green = blue + workspace.green_minus_blue[index];
-                let red = green - workspace.green_minus_red[index];
-                output[pixel] = red * scale;
-                output[pixel + 1] = green * scale;
-                output[pixel + 2] = blue * scale;
-            }
+                div_exponent(
+                    workspace.green_minus_red[index - ts]
+                        + workspace.green_minus_red[index + 1]
+                        + workspace.green_minus_red[index - 1]
+                        + workspace.green_minus_red[index + ts],
+                    2,
+                )
+            };
+            let blue_diff = if denom.abs() > workspace.eps {
+                (w_up * workspace.green_minus_blue[index - ts]
+                    + w_right * workspace.green_minus_blue[index + 1]
+                    + w_left * workspace.green_minus_blue[index - 1]
+                    + w_down * workspace.green_minus_blue[index + ts])
+                    / denom
+            } else {
+                div_exponent(
+                    workspace.green_minus_blue[index - ts]
+                        + workspace.green_minus_blue[index + 1]
+                        + workspace.green_minus_blue[index - 1]
+                        + workspace.green_minus_blue[index + ts],
+                    2,
+                )
+            };
+            let green = workspace.cfa[index];
+            output[pixel] = (green - red_diff) * scale;
+            output[pixel + 1] = green * scale;
+            output[pixel + 2] = (green - blue_diff) * scale;
+        } else if matches!(pattern.channel_at(cc as u32, rr as u32), BayerChannel::R) {
+            let red = workspace.cfa[index];
+            let green = red + workspace.green_minus_red[index];
+            let blue = green - workspace.green_minus_blue[index];
+            output[pixel] = red * scale;
+            output[pixel + 1] = green * scale;
+            output[pixel + 2] = blue * scale;
+        } else {
+            let blue = workspace.cfa[index];
+            let green = blue + workspace.green_minus_blue[index];
+            let red = green - workspace.green_minus_red[index];
+            output[pixel] = red * scale;
+            output[pixel + 1] = green * scale;
+            output[pixel + 2] = blue * scale;
         }
+        let c = channel(pattern, (col_start + lx) as u32, global_y as u32);
+        output[pixel + c] = measured;
     }
 }
 
@@ -1964,7 +1995,13 @@ mod tests {
         let mut bad = vec![0.5_f32; 256];
         bad[17] = f32::NAN;
         let bad_img = MonoImage::from_raw(16, 16, bad).unwrap();
-        assert!(DemosaicAmaze.plan(&bad_img, BayerPattern::RGGB).is_err());
+        assert!(
+            DemosaicAmaze
+                .plan(&bad_img, BayerPattern::RGGB)
+                .unwrap()
+                .render()
+                .is_err()
+        );
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

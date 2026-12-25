@@ -9,10 +9,10 @@ use rayon::prelude::*;
 
 use super::buffer::channel;
 use super::numerics::normalization_scale;
-use super::protocol::{IDemosaicPlan, alloc_rgb_thp, apply_post_in_place};
+use super::protocol::{IDemosaicPlan, TileTarget, split_tile_targets, validate_rgb_dst_len};
 use super::{LmmseMode, LmmseOptions};
 use crate::error::DemosaicError;
-use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerPattern, MonoImage, RawFloat};
 
 const RED: usize = 0;
 const GREEN: usize = 1;
@@ -34,21 +34,51 @@ where
 {
     fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
         let width = self.image.width() as usize;
         let height = self.image.height() as usize;
-        let mut output = alloc_rgb_thp(self.image.width(), self.image.height())?;
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
         interpolate(
             self.image.as_raw(),
-            output.as_mut(),
+            dst,
             width,
             height,
             self.pattern,
             self.options,
             self.halo,
+            |row_buf, row_len, out| {
+                let _ = (row_buf, row_len);
+                post(out);
+            },
+            |row| Some(row),
         );
-        apply_post_in_place(&mut output, post);
-        Ok(output)
+        Ok(())
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        validate_rgb_dst_len(self.image.width(), self.image.height(), dst.len())?;
+        interpolate(
+            self.image.as_raw(),
+            dst,
+            width,
+            height,
+            self.pattern,
+            self.options,
+            self.halo,
+            |row_buf, row_len, out| write_segment(&mut row_buf[..row_len], out),
+            |_| None,
+        );
+        Ok(())
     }
 }
 
@@ -115,22 +145,17 @@ const fn required_halo(mode: LmmseMode) -> usize {
     }
 }
 
-struct LmmseTileOutput<T> {
-    row_start: usize,
-    row_end: usize,
-    col_start: usize,
-    col_end: usize,
-    pixels: Vec<T>,
-}
-
-fn interpolate<T>(
+#[allow(clippy::too_many_arguments)]
+fn interpolate<T, Out: Send>(
     input: &[T],
-    output: &mut [T],
+    dst: &mut [Out],
     width: usize,
     height: usize,
     pattern: BayerPattern,
     options: LmmseOptions,
     halo: usize,
+    emit_row: impl Fn(&mut [T], usize, &mut [Out]) + Sync,
+    direct_row: impl Fn(&mut [Out]) -> Option<&mut [T]> + Sync,
 ) where
     T: RawFloat + Send + Sync,
 {
@@ -156,77 +181,73 @@ fn interpolate<T>(
 
     let num_vertical = height.div_ceil(tile_core);
     let num_horizontal = width.div_ceil(tile_core);
-    let coords: Vec<(usize, usize)> = (0..num_vertical)
-        .flat_map(|tv| (0..num_horizontal).map(move |th| (tv, th)))
+    let row_ranges: Vec<(usize, usize)> = (0..num_vertical)
+        .map(|tv| (tv * tile_core, ((tv + 1) * tile_core).min(height)))
         .collect();
+    let col_ranges: Vec<(usize, usize)> = (0..num_horizontal)
+        .map(|th| (th * tile_core, ((th + 1) * tile_core).min(width)))
+        .collect();
+    let targets = split_tile_targets(dst, width, &row_ranges, &col_ranges);
 
     let tile_area = tile_size * tile_size;
-    let tiles: Vec<LmmseTileOutput<T>> = coords
-        .into_par_iter()
-        .map_init(
-            || vec![T::zero(); 6 * tile_area],
-            |qix, (tile_vertical, tile_horizontal)| {
-                process_tile(
-                    qix,
-                    input,
-                    width,
-                    height,
-                    pattern,
-                    tile_size,
-                    tile_core,
-                    halo,
-                    tile_vertical,
-                    tile_horizontal,
-                    median_passes,
-                    refinement_passes,
-                    h,
-                    scale,
-                    inv_scale,
-                )
-            },
-        )
-        .collect();
-
-    for tile in tiles {
-        let core_cols = tile.col_end - tile.col_start;
-        for (dy, row) in (tile.row_start..tile.row_end).enumerate() {
-            let src_start = dy * core_cols * 3;
-            let dst_start = (row * width + tile.col_start) * 3;
-            output[dst_start..dst_start + core_cols * 3]
-                .copy_from_slice(&tile.pixels[src_start..src_start + core_cols * 3]);
-        }
-    }
+    targets.into_par_iter().for_each_init(
+        || {
+            (
+                vec![T::zero(); 6 * tile_area],
+                vec![T::zero(); tile_size * 3],
+            )
+        },
+        |(qix, row_buf), target| {
+            process_tile(
+                qix,
+                row_buf,
+                input,
+                width,
+                height,
+                pattern,
+                tile_size,
+                halo,
+                target,
+                median_passes,
+                refinement_passes,
+                h,
+                scale,
+                inv_scale,
+                &emit_row,
+                &direct_row,
+            );
+        },
+    );
 }
 
-fn process_tile<T>(
+#[allow(clippy::too_many_arguments)]
+fn process_tile<T, Out>(
     qix: &mut [T],
+    row_buf: &mut [T],
     input: &[T],
     width: usize,
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-    tile_core: usize,
     halo: usize,
-    tile_vertical: usize,
-    tile_horizontal: usize,
+    mut target: TileTarget<'_, Out>,
     median_passes: usize,
     refinement_passes: usize,
     h: [T; 5],
     scale: T,
     inv_scale: T,
-) -> LmmseTileOutput<T>
-where
+    emit_row: &impl Fn(&mut [T], usize, &mut [Out]),
+    direct_row: &impl Fn(&mut [Out]) -> Option<&mut [T]>,
+) where
     T: RawFloat,
 {
     qix.fill(T::zero());
     let tile_area = tile_size * tile_size;
 
-    let row_start = tile_vertical * tile_core;
-    let row_end = (row_start + tile_core).min(height);
-    let col_start = tile_horizontal * tile_core;
-    let col_end = (col_start + tile_core).min(width);
-    let core_rows = row_end - row_start;
-    let core_cols = col_end - col_start;
+    let row_start = target.row_start;
+    let col_start = target.col_start;
+    let core_rows = target.rows.len();
+    let core_cols = target.col_end - col_start;
     let last_rr = core_rows + 2 * halo;
     let last_cc = core_cols + 2 * halo;
 
@@ -263,27 +284,40 @@ where
         refine_tile(qix, base, last_rr, last_cc, pattern, tile_size, tile_area);
     }
 
-    let mut pixels = Vec::with_capacity(core_rows * core_cols * 3);
-    for rr in halo..halo + core_rows {
-        let row = row_start + rr - halo;
-        for cc in halo..halo + core_cols {
-            let col = col_start + cc - halo;
-            let mut out_rgb = [
-                q(qix, RED, rr, cc, tile_size, tile_area) * scale,
-                q(qix, GREEN, rr, cc, tile_size, tile_area) * scale,
-                q(qix, BLUE, rr, cc, tile_size, tile_area) * scale,
-            ];
-            out_rgb[channel(pattern, col as u32, row as u32)] = input[row * width + col];
-            pixels.extend_from_slice(&out_rgb);
+    let row_len = core_cols * 3;
+    for (dy, dst_row) in target.rows.iter_mut().enumerate() {
+        let rr = halo + dy;
+        let row = row_start + dy;
+        if let Some(out_t) = direct_row(dst_row) {
+            for dx in 0..core_cols {
+                let cc = halo + dx;
+                let col = col_start + dx;
+                let mut out_rgb = [
+                    q(qix, RED, rr, cc, tile_size, tile_area) * scale,
+                    q(qix, GREEN, rr, cc, tile_size, tile_area) * scale,
+                    q(qix, BLUE, rr, cc, tile_size, tile_area) * scale,
+                ];
+                out_rgb[channel(pattern, col as u32, row as u32)] = input[row * width + col];
+                let off = dx * 3;
+                out_t[off..off + 3].copy_from_slice(&out_rgb);
+            }
+            emit_row(row_buf, row_len, dst_row);
+        } else {
+            let buf = &mut row_buf[..row_len];
+            for dx in 0..core_cols {
+                let cc = halo + dx;
+                let col = col_start + dx;
+                let mut out_rgb = [
+                    q(qix, RED, rr, cc, tile_size, tile_area) * scale,
+                    q(qix, GREEN, rr, cc, tile_size, tile_area) * scale,
+                    q(qix, BLUE, rr, cc, tile_size, tile_area) * scale,
+                ];
+                out_rgb[channel(pattern, col as u32, row as u32)] = input[row * width + col];
+                let off = dx * 3;
+                buf[off..off + 3].copy_from_slice(&out_rgb);
+            }
+            emit_row(row_buf, row_len, dst_row);
         }
-    }
-
-    LmmseTileOutput {
-        row_start,
-        row_end,
-        col_start,
-        col_end,
-        pixels,
     }
 }
 

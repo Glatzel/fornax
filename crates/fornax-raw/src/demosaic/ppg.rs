@@ -8,9 +8,9 @@
 
 use generic_num::num;
 
-use super::protocol::{IDemosaicPlan, render_row_streaming};
+use super::protocol::{IDemosaicPlan, render_row_streaming, render_row_streaming_mapped};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
 
 const RED: usize = 0;
 const GREEN: usize = 1;
@@ -26,17 +26,57 @@ pub struct PpgPlan<'a, T> {
 impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for PpgPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
-    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+    fn render_into(
+        self,
+        dst: &mut [T],
+        post: impl Fn(&mut [T]) + Sync,
+    ) -> Result<(), DemosaicError> {
         render_row_streaming(
             self.width,
             self.height,
+            dst,
             |y0, out| self.fill_rows(y0, out),
             post,
+        )
+    }
+
+    fn render_into_mapped<Out: Send>(
+        self,
+        dst: &mut [Out],
+        write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
+    ) -> Result<(), DemosaicError> {
+        render_row_streaming_mapped(
+            self.width,
+            self.height,
+            dst,
+            |y0, out| self.fill_rows(y0, out),
+            write_segment,
         )
     }
 }
 
 impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
+    pub(super) fn fill_row_range(&self, y: usize, x_start: usize, x_end: usize, out: &mut [T]) {
+        if x_start >= x_end {
+            return;
+        }
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let gx_start = x_start.saturating_sub(1);
+        let gx_end = (x_end + 1).min(width);
+        let gw = gx_end - gx_start;
+        let gy_start = y.saturating_sub(1);
+        let gy_end = (y + 2).min(height);
+        let mut green_strip = vec![T::zero(); (gy_end - gy_start) * gw];
+        for gy in gy_start..gy_end {
+            let row_offset = (gy - gy_start) * gw;
+            for gx in gx_start..gx_end {
+                green_strip[row_offset + (gx - gx_start)] = self.green_at(gx as u32, gy as u32);
+            }
+        }
+        self.fill_row_slice(y, x_start, x_end, gx_start, gw, gy_start, &green_strip, out);
+    }
+
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
         let width = self.width as usize;
         let height = self.height as usize;
@@ -59,15 +99,27 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         }
 
         for (dy, row) in out.chunks_exact_mut(row_stride).enumerate() {
-            self.fill_row(y0 + dy, g_y_start, &green_strip, row);
+            self.fill_row_slice(y0 + dy, 0, width, 0, width, g_y_start, &green_strip, row);
         }
     }
 
-    fn fill_row(&self, y: usize, g_y_start: usize, green_strip: &[T], out: &mut [T]) {
+    #[allow(clippy::too_many_arguments)]
+    fn fill_row_slice(
+        &self,
+        y: usize,
+        x_start: usize,
+        _x_end: usize,
+        g_x_start: usize,
+        g_stride: usize,
+        g_y_start: usize,
+        green_strip: &[T],
+        out: &mut [T],
+    ) {
         let yu = y as u32;
-        for (x, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        for (dx, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let x = x_start + dx;
             let xu = x as u32;
-            let green = self.green_from_strip(green_strip, g_y_start, xu, yu);
+            let green = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, xu, yu);
             let sensor = self.pattern.channel_at(xu, yu);
 
             match sensor {
@@ -76,20 +128,38 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
                     let missing = BLUE - current;
                     pixel[current] = self.raw_at(xu, yu);
                     pixel[GREEN] = green;
-                    pixel[missing] =
-                        self.opposite_at_non_green(xu, yu, current, green, green_strip, g_y_start);
+                    pixel[missing] = self.opposite_at_non_green(
+                        xu,
+                        yu,
+                        current,
+                        green,
+                        green_strip,
+                        g_x_start,
+                        g_stride,
+                        g_y_start,
+                    );
                 }
                 BayerChannel::GRedRow | BayerChannel::GBlueRow => {
                     let horizontal = horizontal_color(sensor);
                     pixel[GREEN] = green;
-                    pixel[horizontal] =
-                        self.opposite_at_green(xu, yu, horizontal, green, green_strip, g_y_start);
+                    pixel[horizontal] = self.opposite_at_green(
+                        xu,
+                        yu,
+                        horizontal,
+                        green,
+                        green_strip,
+                        g_x_start,
+                        g_stride,
+                        g_y_start,
+                    );
                     pixel[BLUE - horizontal] = self.opposite_at_green(
                         xu,
                         yu,
                         BLUE - horizontal,
                         green,
                         green_strip,
+                        g_x_start,
+                        g_stride,
                         g_y_start,
                     );
                 }
@@ -98,8 +168,16 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
     }
 
     #[inline(always)]
-    const fn green_from_strip(&self, strip: &[T], g_y_start: usize, x: u32, y: u32) -> T {
-        strip[(y as usize - g_y_start) * self.width as usize + x as usize]
+    const fn green_from_strip(
+        &self,
+        strip: &[T],
+        g_x_start: usize,
+        g_stride: usize,
+        g_y_start: usize,
+        x: u32,
+        y: u32,
+    ) -> T {
+        strip[(y as usize - g_y_start) * g_stride + (x as usize - g_x_start)]
     }
 
     fn green_at(&self, x: u32, y: u32) -> T {
@@ -148,6 +226,7 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
             .min(first.max(second))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn opposite_at_green(
         &self,
         x: u32,
@@ -155,6 +234,8 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         color: usize,
         center_green: T,
         green_strip: &[T],
+        g_x_start: usize,
+        g_stride: usize,
         g_y_start: usize,
     ) -> T {
         if x == 0 || y == 0 || x + 1 == self.width || y + 1 == self.height {
@@ -167,9 +248,9 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
                 self.raw_at(x - 1, y),
                 self.raw_at(x + 1, y),
                 [
-                    self.green_from_strip(green_strip, g_y_start, x - 1, y),
+                    self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x - 1, y),
                     center_green,
-                    self.green_from_strip(green_strip, g_y_start, x + 1, y),
+                    self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x + 1, y),
                 ],
             )
         } else {
@@ -177,9 +258,9 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
                 self.raw_at(x, y - 1),
                 self.raw_at(x, y + 1),
                 [
-                    self.green_from_strip(green_strip, g_y_start, x, y - 1),
+                    self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x, y - 1),
                     center_green,
-                    self.green_from_strip(green_strip, g_y_start, x, y + 1),
+                    self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x, y + 1),
                 ],
             )
         };
@@ -187,6 +268,7 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         (first + second + green[1] * num!(2) - green[0] - green[2]) / num!(2)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn opposite_at_non_green(
         &self,
         x: u32,
@@ -194,6 +276,8 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         current: usize,
         center: T,
         green_strip: &[T],
+        g_x_start: usize,
+        g_stride: usize,
         g_y_start: usize,
     ) -> T {
         let missing = BLUE - current;
@@ -205,10 +289,10 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         let sw = self.raw_at(x - 1, y + 1);
         let nw = self.raw_at(x - 1, y - 1);
         let se = self.raw_at(x + 1, y + 1);
-        let g_ne = self.green_from_strip(green_strip, g_y_start, x + 1, y - 1);
-        let g_sw = self.green_from_strip(green_strip, g_y_start, x - 1, y + 1);
-        let g_nw = self.green_from_strip(green_strip, g_y_start, x - 1, y - 1);
-        let g_se = self.green_from_strip(green_strip, g_y_start, x + 1, y + 1);
+        let g_ne = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x + 1, y - 1);
+        let g_sw = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x - 1, y + 1);
+        let g_nw = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x - 1, y - 1);
+        let g_se = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, x + 1, y + 1);
         let ne_diff = (ne - sw).abs() + (g_ne - center).abs() + (center - g_sw).abs();
         let nw_diff = (nw - se).abs() + (g_nw - center).abs() + (center - g_se).abs();
         let ne_guess = ne + sw + center * num!(2) - g_ne - g_sw;
@@ -606,5 +690,25 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fill_row_range_matches_full_render() {
+        let samples: Vec<f32> = (0..40 * 40).map(|i| (i as f32) / 1600.0).collect();
+        let bayer = MonoImage::from_raw(40, 40, samples).unwrap();
+        let plan = DemosaicPpg.plan(&bayer, BayerPattern::RGGB).unwrap();
+        let full = plan.render().unwrap();
+        let full_raw = full.as_raw();
+
+        let plan2 = DemosaicPpg.plan(&bayer, BayerPattern::RGGB).unwrap();
+        for y in [0_usize, 1, 8, 9, 20, 31, 39] {
+            for (x0, x1) in [(0, 9), (31, 40), (9, 31), (5, 17)] {
+                let mut seg = vec![0.0_f32; (x1 - x0) * 3];
+                plan2.fill_row_range(y, x0, x1, &mut seg);
+                let start = (y * 40 + x0) * 3;
+                let end = (y * 40 + x1) * 3;
+                assert_eq!(seg, full_raw[start..end], "row {y} [{x0}..{x1})");
+            }
+        }
     }
 }

@@ -20,12 +20,7 @@ where
         let (w, h) = (width as usize, height as usize);
 
         validate_levels(w, h, levels)?;
-
-        let pw = levels.black.width() as usize;
-        let ph = levels.black.height() as usize;
-        let pattern: Vec<T> = levels.black.as_raw().iter().map(|v| num!(*v)).collect();
-        let white: T = num!(levels.white);
-        let zero = T::zero();
+        let prepared = prepare_levels::<T>(w, levels);
 
         let mut raw = image.into_raw();
         let expected = w.checked_mul(h).ok_or(PreprocessError::ImageTooLarge {
@@ -40,83 +35,156 @@ where
         }
         raw.truncate(expected);
 
-        let delta_h: Option<Vec<T>> = (!levels.black_delta_h.is_empty())
-            .then(|| levels.black_delta_h.iter().map(|v| num!(*v)).collect());
-        let delta_v: Option<Vec<T>> = (!levels.black_delta_v.is_empty())
-            .then(|| levels.black_delta_v.iter().map(|v| num!(*v)).collect());
         let rows_per_band = band_rows(w, h, std::mem::size_of::<T>());
-        // Full-width black row per pattern phase (ph rows, usually 2).
-        // Folds in delta_h, so the inner loop has no modulo/cycle.
-        let base: Vec<Vec<T>> = (0..ph)
-            .map(|py| {
-                (0..w)
-                    .map(|x| {
-                        let b = pattern[py * pw + x % pw];
-                        delta_h.as_ref().map_or(b, |d| b + d[x])
-                    })
-                    .collect()
-            })
-            .collect();
+        raw.par_chunks_mut(w * rows_per_band)
+            .enumerate()
+            .for_each(|(band, rows)| {
+                for (r, row) in rows.chunks_exact_mut(w).enumerate() {
+                    prepared.normalize_row_in_place(band * rows_per_band + r, row);
+                }
+            });
 
-        match delta_v {
-            None => {
-                // Fast path: black and 1/range are periodic -> precompute, no
-                // division in loop. Invalid range => black=0, inv=0 => result
-                // is 0 without a branch.
-                let tables: Vec<(Vec<T>, Vec<T>)> = base
-                    .iter()
-                    .map(|row| {
-                        let mut blk = Vec::with_capacity(w);
-                        let mut inv = Vec::with_capacity(w);
-                        for &b in row {
-                            let range = white - b;
-                            if range > zero {
-                                blk.push(b);
-                                inv.push(T::one() / range);
-                            } else {
-                                blk.push(zero);
-                                inv.push(zero);
-                            }
-                        }
-                        (blk, inv)
-                    })
-                    .collect();
-
-                raw.par_chunks_mut(w * rows_per_band)
-                    .enumerate()
-                    .for_each(|(band, rows)| {
-                        for (r, row) in rows.chunks_exact_mut(w).enumerate() {
-                            let (blk, inv) = &tables[(band * rows_per_band + r) % ph];
-                            for ((p, &b), &k) in row.iter_mut().zip(blk).zip(inv) {
-                                *p = (*p - b) * k;
-                            }
-                        }
-                    });
-            }
-            Some(dv_all) => {
-                raw.par_chunks_mut(w * rows_per_band)
-                    .enumerate()
-                    .for_each(|(band, rows)| {
-                        for (r, row) in rows.chunks_exact_mut(w).enumerate() {
-                            let y = band * rows_per_band + r;
-                            let dv = dv_all[y];
-                            for (p, &b0) in row.iter_mut().zip(&base[y % ph]) {
-                                let b = b0 + dv;
-                                let range = white - b;
-                                let v = (*p - b) / range;
-                                *p = if range > zero { v } else { zero };
-                            }
-                        }
-                    });
-            }
-        }
         let normalized =
             MonoImage::from_raw(width, height, raw).expect("pixel count matches image dimensions");
         Ok(NormalizedMosaic::new(normalized))
     }
 }
 
-fn band_rows(w: usize, h: usize, elem_size: usize) -> usize {
+pub(crate) enum PreparedLevels<T> {
+    Periodic {
+        tables: Vec<(Vec<T>, Vec<T>)>,
+        ph: usize,
+    },
+    PerRow {
+        base: Vec<Vec<T>>,
+        dv: Vec<T>,
+        white: T,
+        ph: usize,
+    },
+}
+
+impl<T: RawFloat> PreparedLevels<T> {
+    #[inline]
+    pub(crate) fn normalize_row_in_place(&self, y: usize, row: &mut [T]) {
+        match self {
+            Self::Periodic { tables, ph } => {
+                let (blk, inv) = &tables[y % *ph];
+                for ((p, &b), &k) in row.iter_mut().zip(blk).zip(inv) {
+                    *p = (*p - b) * k;
+                }
+            }
+            Self::PerRow {
+                base,
+                dv,
+                white,
+                ph,
+            } => {
+                let zero = T::zero();
+                let dv_y = dv[y];
+                let white = *white;
+                for (p, &b0) in row.iter_mut().zip(&base[y % *ph]) {
+                    let b = b0 + dv_y;
+                    let range = white - b;
+                    let v = (*p - b) / range;
+                    *p = if range > zero { v } else { zero };
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cast_and_normalize_row<S: image::Primitive>(
+        &self,
+        y: usize,
+        src: &[S],
+        dst: &mut [T],
+    ) {
+        match self {
+            Self::Periodic { tables, ph } => {
+                let (blk, inv) = &tables[y % *ph];
+                for ((o, &s), (&b, &k)) in dst.iter_mut().zip(src).zip(blk.iter().zip(inv)) {
+                    let p: T = num!(s);
+                    *o = (p - b) * k;
+                }
+            }
+            Self::PerRow {
+                base,
+                dv,
+                white,
+                ph,
+            } => {
+                let zero = T::zero();
+                let dv_y = dv[y];
+                let white = *white;
+                for ((o, &s), &b0) in dst.iter_mut().zip(src).zip(&base[y % *ph]) {
+                    let p: T = num!(s);
+                    let b = b0 + dv_y;
+                    let range = white - b;
+                    let v = (p - b) / range;
+                    *o = if range > zero { v } else { zero };
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_levels<T: RawFloat>(w: usize, levels: &Levels) -> PreparedLevels<T> {
+    let pw = levels.black.width() as usize;
+    let ph = levels.black.height() as usize;
+    let pattern: Vec<T> = levels.black.as_raw().iter().map(|v| num!(*v)).collect();
+    let white: T = num!(levels.white);
+    let zero = T::zero();
+
+    let delta_h: Option<Vec<T>> = (!levels.black_delta_h.is_empty())
+        .then(|| levels.black_delta_h.iter().map(|v| num!(*v)).collect());
+    let delta_v: Option<Vec<T>> = (!levels.black_delta_v.is_empty())
+        .then(|| levels.black_delta_v.iter().map(|v| num!(*v)).collect());
+
+    // Full-width black row per pattern phase (ph rows, usually 2).
+    // Folds in delta_h, so the inner loop has no modulo/cycle.
+    let base: Vec<Vec<T>> = (0..ph)
+        .map(|py| {
+            (0..w)
+                .map(|x| {
+                    let b = pattern[py * pw + x % pw];
+                    delta_h.as_ref().map_or(b, |d| b + d[x])
+                })
+                .collect()
+        })
+        .collect();
+
+    match delta_v {
+        None => {
+            let tables: Vec<(Vec<T>, Vec<T>)> = base
+                .iter()
+                .map(|row| {
+                    let mut blk = Vec::with_capacity(w);
+                    let mut inv = Vec::with_capacity(w);
+                    for &b in row {
+                        let range = white - b;
+                        if range > zero {
+                            blk.push(b);
+                            inv.push(T::one() / range);
+                        } else {
+                            blk.push(zero);
+                            inv.push(zero);
+                        }
+                    }
+                    (blk, inv)
+                })
+                .collect();
+            PreparedLevels::Periodic { tables, ph }
+        }
+        Some(dv) => PreparedLevels::PerRow {
+            base,
+            dv,
+            white,
+            ph,
+        },
+    }
+}
+
+pub(crate) fn band_rows(w: usize, h: usize, elem_size: usize) -> usize {
     let target_bytes = crate::utils::l2_cache_bytes() / 4; // headroom for tables, shared L2, hybrid cores
     let by_bytes = (target_bytes / (w * elem_size).max(1)).max(1);
 
@@ -126,7 +194,11 @@ fn band_rows(w: usize, h: usize, elem_size: usize) -> usize {
 
     by_bytes.min(by_threads)
 }
-fn validate_levels(width: usize, height: usize, levels: &Levels) -> Result<(), PreprocessError> {
+pub(crate) fn validate_levels(
+    width: usize,
+    height: usize,
+    levels: &Levels,
+) -> Result<(), PreprocessError> {
     if width == 0 || height == 0 {
         return Err(PreprocessError::EmptyImage);
     }
