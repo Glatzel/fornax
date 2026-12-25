@@ -33,7 +33,7 @@ are no per-format Cargo features.
 
 | Crate / module | Responsibility |
 | --- | --- |
-| `fornax-raw/src/protocol.rs` | `IDecoder`, `IDecoderEncoding`, `IPreprocessor`, `IPostProcessor` |
+| `fornax-raw/src/protocol.rs` | `IDecoder`, `IPreprocessor`, `IPostProcessor` |
 | `fornax-raw/src/primitive.rs` | `RawMosaic`, `CroppedMosaic`, `NormalizedMosaic`, image aliases |
 | `fornax-raw/src/metadata.rs` | `ProcessMetadata`, `Levels`, `ColorCalibration` |
 | `fornax-bmff` | Bounded ISO-BMFF boxes, FullBoxes, UUID payloads, sample tables |

@@ -8,10 +8,11 @@ use generic_num::num;
 use rayon::prelude::*;
 
 use super::AmazeOptions;
-use super::buffer::{DenseLazy, channel, dense_from_vec};
+use super::buffer::{channel, dense_from_vec};
 use super::numerics::normalization_scale;
+use super::protocol::{IDemosaicPlan, alloc_rgb_thp_vec, apply_post_in_place};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const BORDER: usize = 16;
 const MIN_TILE_SIZE: usize = 2 * BORDER + 4;
@@ -35,31 +36,60 @@ const GAUSS_GRADIENT: [f64; 6] = [
 ];
 const GAUSS_QUINCUNX: [f64; 4] = [0.17, 0.114, 0.046, 0.022];
 
+pub struct AmazePlan<'a, T: RawFloat> {
+    image: &'a MonoImage<T>,
+    pattern: BayerPattern,
+    options: AmazeOptions,
+}
+
+impl<T> IDemosaicPlan<T> for AmazePlan<'_, T>
+where
+    T: RawFloat + Send + Sync,
+{
+    fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
+
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        let output = run(
+            self.image.as_raw(),
+            width,
+            height,
+            self.pattern,
+            self.options.tile_size,
+        )?;
+        let mut image = dense_from_vec(self.image.width(), self.image.height(), output);
+        apply_post_in_place(&mut image, post);
+        Ok(image)
+    }
+}
+
 /// AMaZE Bayer demosaicer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DemosaicAmaze;
 
 impl DemosaicAmaze {
-    /// Runs AMaZE with default [`AmazeOptions`].
+    /// Builds an AMaZE demosaic plan with default [`AmazeOptions`].
     #[cfg(test)]
-    pub fn lazy<T>(
+    pub fn plan<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<AmazePlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
-        self.lazy_with_options(image, pattern, AmazeOptions::DEFAULT)
+        self.plan_with_options(image, pattern, AmazeOptions::DEFAULT)
     }
 
-    /// Runs AMaZE with explicit [`AmazeOptions`] and validates inputs.
-    pub fn lazy_with_options<T>(
+    /// Builds an AMaZE demosaic plan with explicit [`AmazeOptions`] and
+    /// validates inputs.
+    pub fn plan_with_options<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
         options: AmazeOptions,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<AmazePlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -94,12 +124,11 @@ impl DemosaicAmaze {
             ));
         }
 
-        let output = run(input, width, height, pattern, options.tile_size);
-        Ok(DenseLazy::new(dense_from_vec(
-            image.width(),
-            image.height(),
-            output,
-        )))
+        Ok(AmazePlan {
+            image,
+            pattern,
+            options,
+        })
     }
 }
 
@@ -235,7 +264,7 @@ fn run<T>(
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-) -> Vec<T>
+) -> Result<Vec<T>, DemosaicError>
 where
     T: RawFloat + Send + Sync,
 {
@@ -252,7 +281,7 @@ where
         })
         .collect();
 
-    let mut output = vec![num!(0.0); width * height * 3];
+    let mut output = alloc_rgb_thp_vec(width as u32, height as u32)?;
     for tile in tiles {
         let tile_cols = tile.col_end - tile.col_start;
         for row in tile.row_start..tile.row_end {
@@ -274,7 +303,7 @@ where
         }
     }
 
-    output
+    Ok(output)
 }
 
 fn tile_origins(width: usize, height: usize, core_step: usize) -> Vec<(usize, usize)> {
@@ -1655,7 +1684,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demosaic::LazyDemosaic;
+    use crate::demosaic::IDemosaicPlan;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use crate::demosaic::test_support::format_rgb_3dp;
 
@@ -1712,7 +1741,11 @@ mod tests {
             BayerPattern::GBRG,
         ] {
             let input = make_test_bayer(48, 48, pattern, 1.0);
-            let output = DemosaicAmaze.lazy(&input, pattern).unwrap().collect();
+            let output = DemosaicAmaze
+                .plan(&input, pattern)
+                .unwrap()
+                .render()
+                .unwrap();
             for y in 0..input.height() {
                 for x in 0..input.width() {
                     let c = channel(pattern, x, y);
@@ -1740,9 +1773,10 @@ mod tests {
         }
         let bayer = MonoImage::from_raw(w, h, data).unwrap();
         let rgb = DemosaicAmaze
-            .lazy(&bayer, BayerPattern::RGGB)
+            .plan(&bayer, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let has_negative = rgb.as_raw().iter().any(|&v| v < -0.2);
         let has_hdr = rgb.as_raw().iter().any(|&v| v > 1.5);
         assert!(
@@ -1765,13 +1799,15 @@ mod tests {
         .unwrap();
 
         let out_base = DemosaicAmaze
-            .lazy(&base, BayerPattern::RGGB)
+            .plan(&base, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_scaled = DemosaicAmaze
-            .lazy(&scaled, BayerPattern::RGGB)
+            .plan(&scaled, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for (i, (&a, &b)) in out_base
             .as_raw()
@@ -1803,13 +1839,15 @@ mod tests {
         let neg = MonoImage::from_raw(64, 64, data.iter().map(|&v| -v).collect()).unwrap();
 
         let out_pos = DemosaicAmaze
-            .lazy(&pos, BayerPattern::RGGB)
+            .plan(&pos, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_neg = DemosaicAmaze
-            .lazy(&neg, BayerPattern::RGGB)
+            .plan(&neg, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for (i, (&p, &n)) in out_pos
             .as_raw()
@@ -1832,13 +1870,15 @@ mod tests {
         let flipped = MonoImage::from_raw(w as u32, h as u32, flipped_raw).unwrap();
 
         let out = DemosaicAmaze
-            .lazy(&img, BayerPattern::RGGB)
+            .plan(&img, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_flipped = DemosaicAmaze
-            .lazy(&flipped, BayerPattern::BGGR)
+            .plan(&flipped, BayerPattern::BGGR)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for y in 4..h - 4 {
             for x in 4..w - 4 {
@@ -1862,13 +1902,15 @@ mod tests {
     fn amaze_tile_size_consistency() {
         let img = make_test_bayer(96, 96, BayerPattern::RGGB, 1.0);
         let out_small = DemosaicAmaze
-            .lazy_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 36 })
+            .plan_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 36 })
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_default = DemosaicAmaze
-            .lazy_with_options(&img, BayerPattern::RGGB, AmazeOptions::DEFAULT)
+            .plan_with_options(&img, BayerPattern::RGGB, AmazeOptions::DEFAULT)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for (i, (&a, &b)) in out_small
             .as_raw()
@@ -1894,9 +1936,10 @@ mod tests {
             .collect();
         let img = MonoImage::from_raw(40, 40, data).unwrap();
         let rgb = DemosaicAmaze
-            .lazy(&img, BayerPattern::GRBG)
+            .plan(&img, BayerPattern::GRBG)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         assert_eq!(rgb.dimensions(), (40, 40));
         assert!(rgb.as_raw().iter().all(|v| v.is_finite()));
     }
@@ -1904,24 +1947,24 @@ mod tests {
     #[test]
     fn amaze_rejects_invalid_options_and_dimensions() {
         let tiny = MonoImage::from_raw(1, 4, vec![0.5_f32; 4]).unwrap();
-        assert!(DemosaicAmaze.lazy(&tiny, BayerPattern::RGGB).is_err());
+        assert!(DemosaicAmaze.plan(&tiny, BayerPattern::RGGB).is_err());
 
         let img = MonoImage::from_raw(16, 16, vec![0.5_f32; 256]).unwrap();
         assert!(
             DemosaicAmaze
-                .lazy_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 34 })
+                .plan_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 34 })
                 .is_err()
         );
         assert!(
             DemosaicAmaze
-                .lazy_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 37 })
+                .plan_with_options(&img, BayerPattern::RGGB, AmazeOptions { tile_size: 37 })
                 .is_err()
         );
 
         let mut bad = vec![0.5_f32; 256];
         bad[17] = f32::NAN;
         let bad_img = MonoImage::from_raw(16, 16, bad).unwrap();
-        assert!(DemosaicAmaze.lazy(&bad_img, BayerPattern::RGGB).is_err());
+        assert!(DemosaicAmaze.plan(&bad_img, BayerPattern::RGGB).is_err());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1929,9 +1972,10 @@ mod tests {
     fn amaze_matches_24x24_snapshot() {
         let bayer = make_test_bayer(24, 24, BayerPattern::RGGB, 1.0);
         let rgb = DemosaicAmaze
-            .lazy(&bayer, BayerPattern::RGGB)
+            .plan(&bayer, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         insta::assert_snapshot!(format_rgb_3dp(&rgb));
     }
 }

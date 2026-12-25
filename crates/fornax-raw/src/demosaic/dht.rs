@@ -13,10 +13,11 @@ use generic_num::num;
 use rayon::prelude::*;
 
 use super::DhtOptions;
-use super::buffer::{DenseLazy, channel, dense_from_vec};
+use super::buffer::{channel, dense_from_vec};
 use super::numerics::normalization_scale;
+use super::protocol::{IDemosaicPlan, alloc_rgb_thp_vec, apply_post_in_place};
 use crate::error::DemosaicError;
-use crate::{BayerPattern, MonoImage, RawFloat};
+use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const BORDER: usize = 10;
 const MIN_TILE_SIZE: usize = 2 * BORDER + 4;
@@ -35,31 +36,60 @@ const DIAG_LURD: u8 = 1 << 3;
 const DIAG_RULD: u8 = 1 << 4;
 const DIAG_STRONG: u8 = 1 << 5;
 
+pub struct DhtPlan<'a, T: RawFloat> {
+    image: &'a MonoImage<T>,
+    pattern: BayerPattern,
+    options: DhtOptions,
+}
+
+impl<T> IDemosaicPlan<T> for DhtPlan<'_, T>
+where
+    T: RawFloat + Send + Sync,
+{
+    fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
+
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        let output = render(
+            self.image.as_raw(),
+            width,
+            height,
+            self.pattern,
+            self.options.tile_size,
+        )?;
+        let mut image = dense_from_vec(self.image.width(), self.image.height(), output);
+        apply_post_in_place(&mut image, post);
+        Ok(image)
+    }
+}
+
 /// Clean-room linear-light DHT Bayer demosaicer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DemosaicDht;
 
 impl DemosaicDht {
-    /// Runs DHT with default [`DhtOptions`].
+    /// Builds a DHT demosaic plan with default [`DhtOptions`].
     #[cfg(test)]
-    pub fn lazy<T>(
+    pub fn plan<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<DhtPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
-        self.lazy_with_options(image, pattern, DhtOptions::DEFAULT)
+        self.plan_with_options(image, pattern, DhtOptions::DEFAULT)
     }
 
-    /// Runs DHT with explicit [`DhtOptions`] and validates inputs.
-    pub fn lazy_with_options<T>(
+    /// Builds a DHT demosaic plan with explicit [`DhtOptions`] and validates
+    /// inputs.
+    pub fn plan_with_options<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
         options: DhtOptions,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<DhtPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -79,12 +109,11 @@ impl DemosaicDht {
                 .into(),
             ));
         }
-        let output = render(image.as_raw(), width, height, pattern, options.tile_size);
-        Ok(DenseLazy::new(dense_from_vec(
-            image.width(),
-            image.height(),
-            output,
-        )))
+        Ok(DhtPlan {
+            image,
+            pattern,
+            options,
+        })
     }
 }
 
@@ -127,7 +156,7 @@ fn render<T>(
     height: usize,
     pattern: BayerPattern,
     tile_size: usize,
-) -> Vec<T>
+) -> Result<Vec<T>, DemosaicError>
 where
     T: RawFloat + Send + Sync,
 {
@@ -153,7 +182,7 @@ where
         )
         .collect();
 
-    let mut output = vec![T::zero(); width * height * 3];
+    let mut output = alloc_rgb_thp_vec(width as u32, height as u32)?;
     for tile in tile_outputs {
         for dy in 0..tile.core_h {
             let dst_start = ((tile.y_tile + dy) * width + tile.x_tile) * 3;
@@ -174,7 +203,7 @@ where
         }
     }
 
-    output
+    Ok(output)
 }
 
 #[allow(
@@ -677,7 +706,7 @@ const fn reflect_index(index: isize, length: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::LazyDemosaic;
+    use super::super::IDemosaicPlan;
     use super::*;
     use crate::BayerChannel;
 
@@ -741,9 +770,10 @@ mod tests {
         let samples = seeded_mosaic::<f32>(width, height, 0x4448_545F_3234_5F31);
         let mosaic = MonoImage::from_raw(width as u32, height as u32, samples).unwrap();
         let out = DemosaicDht
-            .lazy(&mosaic, BayerPattern::RGGB)
+            .plan(&mosaic, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         insta::assert_snapshot!(
             "dht_24x24_rggb_matches_snapshot",
             super::super::test_support::format_rgb_3dp(&out)
@@ -775,9 +805,10 @@ mod tests {
                     .collect::<Vec<_>>();
                 let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
                 let out = DemosaicDht
-                    .lazy_with_options(&mosaic, pattern, DhtOptions { tile_size: 24 })
+                    .plan_with_options(&mosaic, pattern, DhtOptions { tile_size: 24 })
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
                 for y in 0..height {
                     for x in 0..width {
                         let [ro, go, bo] = out.get_pixel(x, y).0;
@@ -802,7 +833,11 @@ mod tests {
             .collect::<Vec<_>>();
         let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
         for pattern in BayerPattern::ALL {
-            let out = DemosaicDht.lazy(&mosaic, pattern).unwrap().collect();
+            let out = DemosaicDht
+                .plan(&mosaic, pattern)
+                .unwrap()
+                .render()
+                .unwrap();
             for y in 2..height - 2 {
                 for x in 2..width - 2 {
                     let expected = value(x, y);
@@ -827,14 +862,19 @@ mod tests {
 
         let m32 = MonoImage::from_raw(width, height, base_f32.clone()).unwrap();
         let o32 = DemosaicDht
-            .lazy(&m32, BayerPattern::RGGB)
+            .plan(&m32, BayerPattern::RGGB)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for &scale in &[1.0e-12_f32, 1.0e-4, 1.0e4, 1.0e12] {
             let scaled = base_f32.iter().map(|&v| v * scale).collect();
             let ms = MonoImage::from_raw(width, height, scaled).unwrap();
-            let os = DemosaicDht.lazy(&ms, BayerPattern::RGGB).unwrap().collect();
+            let os = DemosaicDht
+                .plan(&ms, BayerPattern::RGGB)
+                .unwrap()
+                .render()
+                .unwrap();
             for (a, b) in os.as_raw().iter().zip(o32.as_raw().iter()) {
                 let expected = *b * scale;
                 let tol = 1.0e-4 * expected.abs().max(scale);
@@ -847,16 +887,21 @@ mod tests {
 
         let negated = base_f32.iter().map(|&v| -v).collect();
         let mn = MonoImage::from_raw(width, height, negated).unwrap();
-        let on = DemosaicDht.lazy(&mn, BayerPattern::RGGB).unwrap().collect();
+        let on = DemosaicDht
+            .plan(&mn, BayerPattern::RGGB)
+            .unwrap()
+            .render()
+            .unwrap();
         for (a, b) in on.as_raw().iter().zip(o32.as_raw().iter()) {
             assert!((*a + *b).abs() <= 1.0e-5, "sign symmetry: {a} vs -{b}");
         }
 
         let m64 = MonoImage::from_raw(width, height, base_f64.clone()).unwrap();
         let o64 = DemosaicDht
-            .lazy(&m64, BayerPattern::GBRG)
+            .plan(&m64, BayerPattern::GBRG)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let scale64 = 1.0e12_f64;
         let ms64 = MonoImage::from_raw(
             width,
@@ -865,9 +910,10 @@ mod tests {
         )
         .unwrap();
         let os64 = DemosaicDht
-            .lazy(&ms64, BayerPattern::GBRG)
+            .plan(&ms64, BayerPattern::GBRG)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         for (a, b) in os64.as_raw().iter().zip(o64.as_raw().iter()) {
             let expected = *b * scale64;
             let tol = 1.0e-10 * expected.abs().max(scale64);
@@ -888,17 +934,20 @@ mod tests {
 
         for pattern in BayerPattern::ALL {
             let o_base = DemosaicDht
-                .lazy_with_options(&m_base, pattern, DhtOptions { tile_size: 24 })
+                .plan_with_options(&m_base, pattern, DhtOptions { tile_size: 24 })
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             let o_h = DemosaicDht
-                .lazy_with_options(&m_h, flip_pattern_h(pattern), DhtOptions { tile_size: 24 })
+                .plan_with_options(&m_h, flip_pattern_h(pattern), DhtOptions { tile_size: 24 })
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             let o_v = DemosaicDht
-                .lazy_with_options(&m_v, flip_pattern_v(pattern), DhtOptions { tile_size: 24 })
+                .plan_with_options(&m_v, flip_pattern_v(pattern), DhtOptions { tile_size: 24 })
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
 
             for y in 0..height as u32 {
                 for x in 0..width as u32 {
@@ -932,17 +981,20 @@ mod tests {
         let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
 
         let out_24 = DemosaicDht
-            .lazy_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 24 })
+            .plan_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 24 })
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_32 = DemosaicDht
-            .lazy_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 32 })
+            .plan_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 32 })
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         let out_128 = DemosaicDht
-            .lazy_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 128 })
+            .plan_with_options(&mosaic, BayerPattern::RGGB, DhtOptions { tile_size: 128 })
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
 
         for (a, b) in out_24.as_raw().iter().zip(out_128.as_raw().iter()) {
             assert!((*a - *b).abs() < 1e-6, "tile_size 24 vs 128: {a} vs {b}");
@@ -953,7 +1005,7 @@ mod tests {
 
         for bad_tile in [22_usize, 25, 0] {
             assert!(matches!(
-                DemosaicDht.lazy_with_options(
+                DemosaicDht.plan_with_options(
                     &mosaic,
                     BayerPattern::RGGB,
                     DhtOptions {
@@ -965,7 +1017,7 @@ mod tests {
         }
         let tiny = MonoImage::from_raw(1, 8, vec![0.0_f32; 8]).unwrap();
         assert!(matches!(
-            DemosaicDht.lazy(&tiny, BayerPattern::RGGB),
+            DemosaicDht.plan(&tiny, BayerPattern::RGGB),
             Err(DemosaicError::InvalidInput(_))
         ));
     }
@@ -977,7 +1029,11 @@ mod tests {
         let samples = seeded_mosaic::<f32>(width as usize, height as usize, 0x4249_5458);
         let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
         for pattern in BayerPattern::ALL {
-            let out = DemosaicDht.lazy(&mosaic, pattern).unwrap().collect();
+            let out = DemosaicDht
+                .plan(&mosaic, pattern)
+                .unwrap()
+                .render()
+                .unwrap();
             for y in 0..height {
                 for x in 0..width {
                     let ch = channel(pattern, x, y);
@@ -996,9 +1052,10 @@ mod tests {
             let samples = vec![0.5_f32; (w * h) as usize];
             let mosaic = MonoImage::from_raw(w, h, samples).unwrap();
             let out = DemosaicDht
-                .lazy(&mosaic, BayerPattern::GBRG)
+                .plan(&mosaic, BayerPattern::GBRG)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             assert!(out.as_raw().iter().all(|&v| (v - 0.5).abs() < 1e-6));
         }
     }

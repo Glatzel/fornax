@@ -8,11 +8,10 @@ pub mod panasonic;
 pub mod phase_one;
 pub mod sony;
 
-use std::fs;
 use std::path::Path;
 
 use canon::{Cr2Image, Cr3Image};
-use fornax_tiff::TiffSource;
+use fornax_io::ByteSource;
 use fujifilm::RafImage;
 use hasselblad::HasselbladImage;
 use nikon::NefImage;
@@ -25,7 +24,7 @@ use crate::dng::dng_decoder::DngImage;
 use crate::dng::metadata::IDecoderDng;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, ProcessMetadata};
-use crate::protocol::{IDecoder, IDecoderEncoding};
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, RawFloat, RawFormat, RawMosaic};
 
 #[derive(Debug)]
@@ -42,6 +41,73 @@ pub enum Decoder {
 }
 
 impl Decoder {
+    /// Opens and parses a RAW file from `input`, dispatching by file extension
+    /// with magic-byte sniffing fallback when the extension is absent or
+    /// unrecognized.
+    pub fn open(input: impl AsRef<Path>) -> Result<Self, DecodeError> {
+        let path = input.as_ref();
+        match Self::decode(path) {
+            Ok(decoder) => Ok(decoder),
+            Err(DecodeError::Unsupported(_)) => {
+                let source = open_dng_source(path)?;
+                Self::from_sniffed_source(source)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Parses a RAW image from an in-memory or memory-mapped [`ByteSource`]
+    /// using an explicit [`RawFormat`].
+    pub fn from_source(source: ByteSource, format: RawFormat) -> Result<Self, DecodeError> {
+        match format {
+            RawFormat::Dng => Ok(Self::Dng(DngImage::parse_source(source)?)),
+            RawFormat::Cr2 => Ok(Self::Cr2(Cr2Image::parse_source(source)?)),
+            RawFormat::Cr3 | RawFormat::Crm => Ok(Self::Cr3(Cr3Image::parse(&source)?)),
+            RawFormat::Arw | RawFormat::Nrw => Ok(Self::Arw(ArwImage::parse_source(source)?)),
+            RawFormat::Nef => Ok(Self::Nef(NefImage::parse_source(source)?)),
+            RawFormat::Hasselblad3fr => Ok(Self::Hasselblad(HasselbladImage::parse(&source)?)),
+            RawFormat::Iiq => Ok(Self::Iiq(IiqImage::parse(&source)?)),
+            RawFormat::Raf => Ok(Self::Raf(RafImage::parse(&source)?)),
+            RawFormat::Rw2 => Ok(Self::Rw2(Rw2Image::parse(&source)?)),
+        }
+    }
+
+    fn from_sniffed_source(source: ByteSource) -> Result<Self, DecodeError> {
+        let bytes = source.as_slice();
+        if bytes.starts_with(b"FUJIFILMCCD-RAW") {
+            return Ok(Self::Raf(RafImage::parse(bytes)?));
+        }
+        if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
+            return Ok(Self::Cr3(Cr3Image::parse(bytes)?));
+        }
+        if bytes.starts_with(b"II\x55\x00") {
+            return Ok(Self::Rw2(Rw2Image::parse(bytes)?));
+        }
+        if bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a") {
+            if let Ok(dng) = DngImage::parse_source(source.clone()) {
+                return Ok(Self::Dng(dng));
+            }
+            if let Ok(cr2) = Cr2Image::parse_source(source.clone()) {
+                return Ok(Self::Cr2(cr2));
+            }
+            if let Ok(nef) = NefImage::parse_source(source.clone()) {
+                return Ok(Self::Nef(nef));
+            }
+            if let Ok(arw) = ArwImage::parse_source(source.clone()) {
+                return Ok(Self::Arw(arw));
+            }
+            if let Ok(hasselblad) = HasselbladImage::parse(bytes) {
+                return Ok(Self::Hasselblad(hasselblad));
+            }
+            if let Ok(iiq) = IiqImage::parse(bytes) {
+                return Ok(Self::Iiq(iiq));
+            }
+        }
+        Err(DecodeError::Unsupported(
+            "unrecognized RAW container".into(),
+        ))
+    }
+
     /// Return the source encoding selected by the parsed decoder.
     pub fn encoding_metadata(&self) -> EncodingMetadata {
         match self {
@@ -81,11 +147,7 @@ impl IDecoder for Decoder {
             }
             Ok(RawFormat::Cr3 | RawFormat::Crm) => {
                 clerk::debug!("Reading Canon CR3/CRM: {}", input.display());
-                let source = fs::read(input).map_err(|error| {
-                    DecodeError::Other(
-                        format!("reading {} failed: {error}", input.display()).into(),
-                    )
-                })?;
+                let source = open_dng_source(input)?;
                 Ok(Self::Cr3(Cr3Image::parse(&source)?))
             }
             Ok(RawFormat::Arw | RawFormat::Nrw) => {
@@ -177,9 +239,7 @@ impl IDecoder for Decoder {
             Self::Rw2(parsed) => parsed.process_metadata(),
         }
     }
-}
 
-impl IDecoderEncoding for Decoder {
     fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
 }
 
@@ -199,8 +259,8 @@ impl IDecoderDng for Decoder {
     }
 }
 
-fn open_dng_source(path: &Path) -> Result<TiffSource, DecodeError> {
-    TiffSource::from_path(path).map_err(|error| {
+fn open_dng_source(path: &Path) -> Result<ByteSource, DecodeError> {
+    ByteSource::from_path(path).map_err(|error| {
         DecodeError::Other(format!("opening {} failed: {error}", path.display()).into())
     })
 }

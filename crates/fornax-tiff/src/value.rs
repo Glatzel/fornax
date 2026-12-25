@@ -1,5 +1,7 @@
 use std::fmt;
 
+use mischief_api::IDiagnosis;
+
 /// Maximum byte-list length stored as individual [`Value::Byte`] entries.
 pub const LARGE_BYTE_VALUE_THRESHOLD: usize = 64;
 
@@ -261,36 +263,23 @@ where
 }
 
 /// Failure to convert a TIFF scalar into an unsigned integer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
+#[diagnosis(description = "TIFF value is not representable as an unsigned integer")]
 pub struct ValueConversionError;
 
-impl fmt::Display for ValueConversionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("TIFF value is not representable as an unsigned integer")
-    }
-}
-
-impl std::error::Error for ValueConversionError {}
-
 /// Failure to access unsigned integers from a TIFF directory field.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, IDiagnosis, PartialEq)]
+#[diagnosis(display, error)]
+#[non_exhaustive]
 pub enum ValueAccessError {
     /// The requested tag is absent.
+    #[diagnosis(description = "TIFF tag is missing")]
     Missing,
     /// The tag value cannot be converted to unsigned integers.
+    #[diagnosis(description = "TIFF value is not an unsigned integer list")]
     InvalidType,
     /// A converted value does not fit the requested target integer type.
+    #[diagnosis(description = "TIFF value does not fit the target integer type")]
     Overflow,
 }
-
-impl fmt::Display for ValueAccessError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Missing => "TIFF tag is missing",
-            Self::InvalidType => "TIFF value is not an unsigned integer list",
-            Self::Overflow => "TIFF value does not fit the target integer type",
-        })
-    }
-}
-
-impl std::error::Error for ValueAccessError {}

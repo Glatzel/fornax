@@ -19,7 +19,6 @@ where
         let (width, height) = image.dimensions();
         let (w, h) = (width as usize, height as usize);
 
-        #[cfg(debug_assertions)]
         validate_levels(w, h, levels)?;
 
         let pw = levels.black.width() as usize;
@@ -127,7 +126,6 @@ fn band_rows(w: usize, h: usize, elem_size: usize) -> usize {
 
     by_bytes.min(by_threads)
 }
-#[cfg(debug_assertions)]
 fn validate_levels(width: usize, height: usize, levels: &Levels) -> Result<(), PreprocessError> {
     if width == 0 || height == 0 {
         return Err(PreprocessError::EmptyImage);

@@ -801,6 +801,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "fornax"
+version = "0.0.17"
+dependencies = [
+ "fornax-bmff",
+ "fornax-codec",
+ "fornax-core",
+ "fornax-io",
+ "fornax-large-alloc",
+ "fornax-raw",
+ "fornax-tiff",
+ "generic-num",
+ "image 0.25.9",
+ "mischief-api",
+ "num-traits",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fornax-bmff"
 version = "0.0.17"
 dependencies = [
@@ -814,6 +835,7 @@ dependencies = [
  "bytemuck",
  "flate2",
  "fornax-core",
+ "fornax-io",
  "fornax-large-alloc",
  "image 0.25.9",
  "jxl-oxide",
@@ -849,6 +871,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fornax-io"
+version = "0.0.17"
+dependencies = [
+ "memmap2",
+]
+
+[[package]]
 name = "fornax-large-alloc"
 version = "0.0.17"
 dependencies = [
@@ -870,6 +899,7 @@ dependencies = [
  "fornax-codec",
  "fornax-core",
  "fornax-devtool",
+ "fornax-io",
  "fornax-large-alloc",
  "fornax-tiff",
  "generic-num",
@@ -886,6 +916,7 @@ dependencies = [
  "rawler",
  "rayon",
  "rstest",
+ "serde",
  "serde_json",
  "sha2",
  "strum",
@@ -901,10 +932,10 @@ dependencies = [
  "clap-style",
  "clap-verbosity-flag",
  "clerk",
+ "fornax",
  "fornax-raw",
  "image 0.25.9",
  "mischief",
- "num-traits",
  "rayon",
  "serde",
  "serde_json",
@@ -919,8 +950,8 @@ dependencies = [
  "fornax-codec",
  "fornax-core",
  "fornax-devtool",
+ "fornax-io",
  "image 0.25.9",
- "memmap2",
  "mischief-api",
  "num_enum",
  "rstest",

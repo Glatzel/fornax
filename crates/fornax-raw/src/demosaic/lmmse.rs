@@ -7,11 +7,12 @@
 use generic_num::num;
 use rayon::prelude::*;
 
-use super::buffer::{DenseLazy, channel, dense_from_vec};
+use super::buffer::channel;
 use super::numerics::normalization_scale;
+use super::protocol::{IDemosaicPlan, alloc_rgb_thp, apply_post_in_place};
 use super::{LmmseMode, LmmseOptions};
 use crate::error::DemosaicError;
-use crate::{BayerPattern, MonoImage, RawFloat};
+use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const RED: usize = 0;
 const GREEN: usize = 1;
@@ -20,28 +21,59 @@ const BLUE: usize = 2;
 const VARIANCE_FLOOR: f64 = 1.0e-12;
 const REFINE_EDGE_SCALE: f64 = 1.0e-2;
 
+pub struct LmmsePlan<'a, T: RawFloat> {
+    image: &'a MonoImage<T>,
+    pattern: BayerPattern,
+    options: LmmseOptions,
+    halo: usize,
+}
+
+impl<T> IDemosaicPlan<T> for LmmsePlan<'_, T>
+where
+    T: RawFloat + Send + Sync,
+{
+    fn dimensions(&self) -> (u32, u32) { self.image.dimensions() }
+
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        let width = self.image.width() as usize;
+        let height = self.image.height() as usize;
+        let mut output = alloc_rgb_thp(self.image.width(), self.image.height())?;
+        interpolate(
+            self.image.as_raw(),
+            output.as_mut(),
+            width,
+            height,
+            self.pattern,
+            self.options,
+            self.halo,
+        );
+        apply_post_in_place(&mut output, post);
+        Ok(output)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DemosaicLmmse;
 
 impl DemosaicLmmse {
     #[cfg(test)]
-    pub fn lazy<T>(
+    pub fn plan<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<LmmsePlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
-        self.lazy_with_options(image, pattern, LmmseOptions::DEFAULT)
+        self.plan_with_options(image, pattern, LmmseOptions::DEFAULT)
     }
 
-    pub fn lazy_with_options<T>(
+    pub fn plan_with_options<'a, T>(
         &self,
-        image: &MonoImage<T>,
+        image: &'a MonoImage<T>,
         pattern: BayerPattern,
         options: LmmseOptions,
-    ) -> Result<DenseLazy<T>, DemosaicError>
+    ) -> Result<LmmsePlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -65,22 +97,12 @@ impl DemosaicLmmse {
             ));
         }
 
-        let mut output = vec![T::zero(); width * height * 3];
-        interpolate(
-            image.as_raw(),
-            &mut output,
-            width,
-            height,
+        Ok(LmmsePlan {
+            image,
             pattern,
             options,
             halo,
-        );
-
-        Ok(DenseLazy::new(dense_from_vec(
-            image.width(),
-            image.height(),
-            output,
-        )))
+        })
     }
 }
 
@@ -862,7 +884,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::demosaic::LazyDemosaic;
+    use crate::demosaic::IDemosaicPlan;
 
     fn seeded_mosaic<T>(width: u32, height: u32, offset: f64, scale: f64) -> MonoImage<T>
     where
@@ -882,7 +904,7 @@ mod tests {
     #[test]
     fn fixed_16x16_rggb_mosaic_matches_snapshot() -> mischief::Result<()> {
         let image: MonoImage<f32> = seeded_mosaic(16, 16, -0.5, 2.5);
-        let output = DemosaicLmmse.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicLmmse.plan(&image, BayerPattern::RGGB)?.render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -904,7 +926,7 @@ mod tests {
             for value in [-0.25_f32, 0.0_f32, 0.25_f32, 4.0_f32] {
                 let image = MonoImage::from_raw(32, 32, vec![value; 32 * 32]).unwrap();
                 let output = DemosaicLmmse
-                    .lazy_with_options(
+                    .plan_with_options(
                         &image,
                         pattern,
                         LmmseOptions {
@@ -912,7 +934,7 @@ mod tests {
                             tile_size: LmmseOptions::DEFAULT_TILE_SIZE,
                         },
                     )?
-                    .collect();
+                    .render()?;
                 assert!(
                     output
                         .as_raw()
@@ -933,7 +955,7 @@ mod tests {
             })
             .collect();
         let image = MonoImage::from_raw(32, 32, colored).unwrap();
-        let output = DemosaicLmmse.lazy(&image, pattern)?.collect();
+        let output = DemosaicLmmse.plan(&image, pattern)?.render()?;
         for y in 0..32_u32 {
             for x in 0..32_u32 {
                 let px = output.get_pixel(x, y).0;
@@ -958,7 +980,7 @@ mod tests {
             })
             .collect();
         let image = MonoImage::from_raw(width, height, samples).unwrap();
-        let output = DemosaicLmmse.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicLmmse.plan(&image, BayerPattern::RGGB)?.render()?;
         for y in 0..height {
             for x in 0..width {
                 for ch in output.get_pixel(x, y).0 {
@@ -983,7 +1005,9 @@ mod tests {
     #[test]
     fn positive_scale_and_shift_invariance_hold() -> mischief::Result<()> {
         let base_f32: MonoImage<f32> = seeded_mosaic(32, 32, -0.5, 2.5);
-        let base_out_f32 = DemosaicLmmse.lazy(&base_f32, BayerPattern::GBRG)?.collect();
+        let base_out_f32 = DemosaicLmmse
+            .plan(&base_f32, BayerPattern::GBRG)?
+            .render()?;
         for scale in [1.0e-4_f32, 1.0e-2, 1.0e2, 1.0e4, 1.0e12, 1.0e-12] {
             let scaled = MonoImage::from_raw(
                 32,
@@ -991,7 +1015,7 @@ mod tests {
                 base_f32.as_raw().iter().map(|v| *v * scale).collect(),
             )
             .unwrap();
-            let out = DemosaicLmmse.lazy(&scaled, BayerPattern::GBRG)?.collect();
+            let out = DemosaicLmmse.plan(&scaled, BayerPattern::GBRG)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f32.as_raw()) {
                 assert!(a.is_finite());
                 let expected = *b * scale;
@@ -1004,7 +1028,9 @@ mod tests {
         }
 
         let base_f64: MonoImage<f64> = seeded_mosaic(32, 32, -0.25, 1.5);
-        let base_out_f64 = DemosaicLmmse.lazy(&base_f64, BayerPattern::BGGR)?.collect();
+        let base_out_f64 = DemosaicLmmse
+            .plan(&base_f64, BayerPattern::BGGR)?
+            .render()?;
         for shift in [-0.37_f64, 12.5_f64] {
             let shifted = MonoImage::from_raw(
                 32,
@@ -1012,7 +1038,7 @@ mod tests {
                 base_f64.as_raw().iter().map(|v| *v + shift).collect(),
             )
             .unwrap();
-            let out = DemosaicLmmse.lazy(&shifted, BayerPattern::BGGR)?.collect();
+            let out = DemosaicLmmse.plan(&shifted, BayerPattern::BGGR)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f64.as_raw()) {
                 let expected = *b + shift;
                 let tol = 1.0e-7 * expected.abs().max(1.0);
@@ -1051,9 +1077,9 @@ mod tests {
             (BayerPattern::BGGR, BayerPattern::GBRG, BayerPattern::GRBG),
             (BayerPattern::GBRG, BayerPattern::BGGR, BayerPattern::RGGB),
         ] {
-            let out = DemosaicLmmse.lazy(&base, pattern)?.collect();
-            let out_h = DemosaicLmmse.lazy(&h_flip, h_pat)?.collect();
-            let out_v = DemosaicLmmse.lazy(&v_flip, v_pat)?.collect();
+            let out = DemosaicLmmse.plan(&base, pattern)?.render()?;
+            let out_h = DemosaicLmmse.plan(&h_flip, h_pat)?.render()?;
+            let out_v = DemosaicLmmse.plan(&v_flip, v_pat)?.render()?;
             for y in 0..height {
                 for x in 0..width {
                     let a = out.get_pixel(x, y).0;
@@ -1078,10 +1104,10 @@ mod tests {
     #[test]
     fn tile_size_options_and_tiny_images_are_handled() -> mischief::Result<()> {
         let image: MonoImage<f32> = seeded_mosaic(180, 180, -0.25, 2.0);
-        let default_out = DemosaicLmmse.lazy(&image, BayerPattern::RGGB)?.collect();
+        let default_out = DemosaicLmmse.plan(&image, BayerPattern::RGGB)?.render()?;
         for tile_size in [64_usize, 200] {
             let out = DemosaicLmmse
-                .lazy_with_options(
+                .plan_with_options(
                     &image,
                     BayerPattern::RGGB,
                     LmmseOptions {
@@ -1089,7 +1115,7 @@ mod tests {
                         tile_size,
                     },
                 )?
-                .collect();
+                .render()?;
             assert_eq!(
                 out, default_out,
                 "tile_size={tile_size} differed from default"
@@ -1098,7 +1124,7 @@ mod tests {
 
         for bad in [20_usize, 29, 137] {
             assert!(matches!(
-                DemosaicLmmse.lazy_with_options(
+                DemosaicLmmse.plan_with_options(
                     &image,
                     BayerPattern::RGGB,
                     LmmseOptions {
@@ -1112,15 +1138,15 @@ mod tests {
 
         let tiny = MonoImage::from_raw(1, 2, vec![0.5_f32; 2]).unwrap();
         assert!(matches!(
-            DemosaicLmmse.lazy(&tiny, BayerPattern::RGGB),
+            DemosaicLmmse.plan(&tiny, BayerPattern::RGGB),
             Err(DemosaicError::InvalidInput(_))
         ));
 
         let small = MonoImage::from_raw(4, 4, (0..16).map(|i| i as f64 / 15.0).collect()).unwrap();
         assert_eq!(
             DemosaicLmmse
-                .lazy(&small, BayerPattern::RGGB)?
-                .collect()
+                .plan(&small, BayerPattern::RGGB)?
+                .render()?
                 .dimensions(),
             (4, 4)
         );
@@ -1132,7 +1158,7 @@ mod tests {
         let image: MonoImage<f64> = seeded_mosaic(64, 64, 0.0, 1.0);
         let run = |mode| -> mischief::Result<_> {
             Ok(DemosaicLmmse
-                .lazy_with_options(
+                .plan_with_options(
                     &image,
                     BayerPattern::GBRG,
                     LmmseOptions {
@@ -1140,10 +1166,10 @@ mod tests {
                         tile_size: LmmseOptions::DEFAULT_TILE_SIZE,
                     },
                 )?
-                .collect())
+                .render()?)
         };
 
-        let legacy = DemosaicLmmse.lazy(&image, BayerPattern::GBRG)?.collect();
+        let legacy = DemosaicLmmse.plan(&image, BayerPattern::GBRG)?.render()?;
         let basic = run(LmmseMode::Basic)?;
         let median = run(LmmseMode::Median)?;
         let three_medians = run(LmmseMode::ThreeMedians)?;
@@ -1160,7 +1186,7 @@ mod tests {
     fn measured_bayer_samples_are_preserved() -> mischief::Result<()> {
         let image: MonoImage<f64> = seeded_mosaic(32, 32, -0.5, 2.0);
         for pattern in BayerPattern::ALL {
-            let output = DemosaicLmmse.lazy(&image, pattern)?.collect();
+            let output = DemosaicLmmse.plan(&image, pattern)?.render()?;
             for y in 0..image.height() {
                 for x in 0..image.width() {
                     let c = channel(pattern, x, y);
@@ -1197,7 +1223,7 @@ mod tests {
             })
             .collect();
         let image = MonoImage::from_raw(width, height, samples).unwrap();
-        let output = DemosaicLmmse.lazy(&image, pattern)?.collect();
+        let output = DemosaicLmmse.plan(&image, pattern)?.render()?;
         let code =
             |x: u32, y: u32, c: usize| (output.get_pixel(x, y)[c] * f32::from(u16::MAX)).round();
 

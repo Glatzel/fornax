@@ -95,6 +95,7 @@ pub fn parse(source: &[u8], sample_index: usize) -> Result<Parsed, DecodeError> 
     .map_err(|error| match error {
         fornax_codec::CodecError::Unsupported(message) => DecodeError::Unsupported(message),
         fornax_codec::CodecError::InvalidInput(message) => DecodeError::InvalidInput(message),
+        other => DecodeError::Other(other.to_string().into()),
     })?;
     let iad1 = match child(&craw, FourCc::new(*b"CDI1"), 82)? {
         Some(cdi1) => child(&cdi1, FourCc::new(*b"IAD1"), 4)?,
@@ -579,5 +580,6 @@ fn bmff_invalid(error: BmffError) -> DecodeError {
     match error {
         BmffError::InvalidInput(message) => DecodeError::InvalidInput(message),
         BmffError::LimitExceeded(message) => DecodeError::Unsupported(message),
+        other => DecodeError::Other(other.to_string().into()),
     }
 }

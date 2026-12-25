@@ -8,7 +8,7 @@ use fornax_raw::dng::Directory;
 use fornax_raw::dng::metadata::IDecoderDng;
 use fornax_raw::error::DecodeError;
 use fornax_raw::metadata::{EncodingMetadata, ProcessMetadata};
-use fornax_raw::protocol::{IDecoder, IDecoderEncoding};
+use fornax_raw::protocol::IDecoder;
 use fornax_tiff::constants::TiffTag;
 use fornax_tiff::{Tag, Value};
 
@@ -126,7 +126,8 @@ pub const fn classify_decode_error(error: &DecodeError) -> &'static str {
         | DecodeError::InvalidColorTransform(_)
         | DecodeError::WriteUnsupported { .. }
         | DecodeError::WriteIo { .. }
-        | DecodeError::WriteInvalidMetadata { .. } => "other",
+        | DecodeError::WriteInvalidMetadata { .. }
+        | _ => "other",
     }
 }
 
@@ -150,7 +151,7 @@ pub fn runner_row(error_kind: &str) -> StageRow {
 
 pub fn evaluate_decoder<D>(path: &Path) -> std::result::Result<StageRow, String>
 where
-    D: IDecoder + IDecoderDng + IDecoderEncoding,
+    D: IDecoder + IDecoderDng,
 {
     clerk::info!("evaluating {}", path.display());
     let decoder =

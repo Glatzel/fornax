@@ -215,6 +215,7 @@ impl_from_image_for_tiff_image!(f64, F64);
 /// Failure during high-level TIFF image reading or writing.
 #[derive(Debug, IDiagnosis)]
 #[diagnosis(display, error)]
+#[non_exhaustive]
 pub enum TiffIoError {
     /// Low-level TIFF container parsing or writing failure.
     #[diagnosis(transparent)]
@@ -241,7 +242,7 @@ impl From<SampleBufferError> for TiffIoError {
     fn from(error: SampleBufferError) -> Self { Self::Codec(error.into()) }
 }
 
-pub fn deinterleave_planes<T>(
+pub(crate) fn deinterleave_planes<T>(
     width: u32,
     height: u32,
     samples_per_pixel: usize,
@@ -274,7 +275,7 @@ where
         .collect()
 }
 
-pub fn interleave_planes<T>(planes: &[MonoImage<T>]) -> Vec<T>
+pub(crate) fn interleave_planes<T>(planes: &[MonoImage<T>]) -> Vec<T>
 where
     T: image::Primitive,
 {

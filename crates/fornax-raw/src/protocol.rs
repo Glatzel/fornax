@@ -16,11 +16,7 @@ pub trait IDecoder: Send + Sync {
     where
         T: RawFloat;
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError>;
-}
-
-/// Reports the source encoding selected by a successfully parsed decoder.
-pub trait IDecoderEncoding {
-    fn encoding_metadata(&self) -> EncodingMetadata;
+    fn encoding_metadata(&self) -> EncodingMetadata { EncodingMetadata::unknown() }
 }
 
 pub trait IPreprocessor<T>: Sized
@@ -39,10 +35,6 @@ pub trait IPostProcessMetadata: Sync {
     /// Normalized color calibration (white balance, profiles, camera -> XYZ
     /// D50).
     fn color_calibration(&self) -> &ColorCalibration;
-
-    /// Black/white levels; drop this method (and `T`) if the trait is
-    /// color-only.
-    fn levels(&self) -> &Levels;
 
     /// Convenience: build the transforms for a white point.
     fn resolve_color(&self) -> ColorTransform { self.color_calibration().resolve() }

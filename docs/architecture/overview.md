@@ -17,13 +17,15 @@ rejected before preprocessing.
 
 | Crate | Role | Internal dependencies |
 | --- | --- | --- |
-| `fornax-core` | Shared `MonoImage`, `RgbImage`, `RgbaImage`, `UvImage`, `MultiPlaneImage` aliases. | None |
+| `fornax-io` | Shared `ByteOrder` and owned/mapped `ByteSource` (`mmap` feature). | None |
+| `fornax-core` | Shared `MonoImage`, `RgbImage`, `RgbaImage`, `UvImage`, `MultiPlaneImage`, and `Rect`. | None |
 | `fornax-bmff` | Bounded ISO-BMFF boxes, FullBoxes, UUID payloads, and sample tables. | None |
 | `fornax-large-alloc` | Linux `alloc_zeroed` + `MADV_HUGEPAGE` hints for large owned buffers. | None |
-| `fornax-codec` | Format-neutral decode/encode requests, `SampleBuffer`, `ICodecDecode`/`ICodecEncode`, predictors, Huffman, generic codecs. | `fornax-core`, `fornax-large-alloc` |
-| `fornax-tiff` | Generic TIFF tags, values, directories, classic/BigTIFF parser, classic-TIFF writer, optional `raster` IO. | `fornax-codec` (optional) |
-| `fornax-raw` | Shared raw contracts, DNG decoder/writer, 7 unconditional vendor decoders, preprocess, demosaic, post-process, public facade. | `fornax-core`, `fornax-bmff`, `fornax-codec`, `fornax-large-alloc`, `fornax-tiff` |
-| `fornax-raw-cli` | Standalone `fornax-raw` batch CLI for DNG, TIFF/JPEG, and metadata JSON. | `fornax-raw` |
+| `fornax-codec` | Format-neutral decode/encode requests, `SampleBuffer`, `ICodecDecode`/`ICodecEncode`, predictors, Huffman, generic codecs. | `fornax-core`, `fornax-io`, `fornax-large-alloc` |
+| `fornax-tiff` | Generic TIFF tags, values, directories, classic/BigTIFF parser, classic-TIFF writer, `raster` codec bridge, `image-io` (`TiffImage`). | `fornax-io`, `fornax-codec` (`raster`), `fornax-core` (`image-io`) |
+| `fornax-raw` | Shared raw contracts, DNG decoder/writer, 7 unconditional vendor decoders, preprocess, demosaic, post-process, public facade. | `fornax-core`, `fornax-io`, `fornax-bmff`, `fornax-codec`, `fornax-large-alloc`, `fornax-tiff` |
+| `fornax` | High-level umbrella facade: `develop()`, `Frame`, `IOperator`/`IOperatorExt`, `ops`, `presets`, and low-level re-exports. | `fornax-io`, `fornax-core`, `fornax-bmff`, `fornax-codec`, `fornax-large-alloc`, `fornax-tiff` (opt), `fornax-raw` (opt) |
+| `fornax-raw-cli` | Standalone `fornax-raw` batch CLI for DNG, TIFF/JPEG, and metadata JSON. | `fornax`, `fornax-raw` |
 | `compare-demosaic` | Synthetic demosaic evaluation runner. | `fornax-raw`, `fornax-tiff`, `fornax-devtool` |
 | `decoder-tracker` | Manual sharded raw.pixls.us regression tracker and golden manifest/hash tool. | `fornax-raw`, `fornax-tiff` |
 | `fornax-devtool` | Benchmark config and image-saving helpers. | `fornax-bmff`, `fornax-tiff` |
@@ -39,6 +41,7 @@ pub trait IDecoder: Send + Sync {
     fn raw_mosaic(&self) -> Result<RawMosaic, DecodeError>;
     fn cropped_mosaic<T: RawFloat>(&self) -> Result<CroppedMosaic<T>, DecodeError>;
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError>;
+    fn encoding_metadata(&self) -> EncodingMetadata { EncodingMetadata::unknown() }
 }
 ```
 
@@ -51,10 +54,11 @@ At the codec layer, `fornax_codec::ICodecDecode` decodes a `DecodeRequest` into
 a single-band `SampleBuffer` (`U8`/`U16`/`U32`/`F32`/`F64` `MonoImage`).
 `fornax-codec` owns format-neutral codecs (`DecodeCompression`/`EncodeCompression`)
 and never depends on TIFF, DNG, or vendor raw types; vendor stream codecs stay
-inside `fornax-raw`. `fornax-tiff`'s non-default `raster` feature connects
-`RasterLayout`/`RasterRequest` to `fornax-codec`, while `fornax_raw::dng::constants`
-owns DNG-specific compression IDs (`34892`, `52546`) before falling back to
-`resolve_tiff_compression`.
+inside `fornax-raw`. `fornax-tiff`'s `raster` feature connects
+`RasterLayout`/`RasterRequest` to `fornax-codec`, while `image-io` (enabled by
+default) adds `TiffImage` IO via `fornax-core` and `image`;
+`fornax_raw::dng::constants` owns DNG-specific compression IDs (`34892`,
+`52546`) before falling back to `resolve_tiff_compression`.
 
 ## Pipeline flow
 
@@ -65,8 +69,8 @@ RAW file -> IDecoder::decode -> raw_mosaic / process_metadata / cropped_mosaic<T
 
 - `Preprocessor` subtracts repeating black levels and optional row/column deltas,
   then normalizes by the remaining white-level range.
-- `PostProcessor::default()` runs `Linear` demosaicing and applies green-normalized
-  white-balance coefficients when present; `fornax-raw-cli` defaults to `Rcd`.
+- `PostProcessor::default()` runs `Rcd` demosaicing and applies green-normalized
+  white-balance coefficients when present; `fornax-raw-cli` also defaults to `Rcd`.
 - `PostProcessor` can emit camera-native RGB (default) or convert scene-linear
   samples to `Srgb`, `AdobeRgb`, `WideGamutRgb`, `ProPhotoRgb`, `Xyz`,
   `Aces2065_1`, `AcesCg`, `DciP3`, or `Rec2020`.

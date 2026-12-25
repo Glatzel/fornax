@@ -8,7 +8,7 @@ use fornax_raw::metadata::{
     ColorCalibration, EncodingMetadata, EncodingSampleFormat, Levels, MetadataSource,
     ProcessMetadata, RawColorMeta,
 };
-use fornax_raw::protocol::{IDecoder, IDecoderEncoding};
+use fornax_raw::protocol::IDecoder;
 use fornax_raw::{BayerPattern, CroppedMosaic, MonoImage, RawFloat, RawMosaic};
 use fornax_tiff::Value;
 use image::math::Rect;
@@ -281,15 +281,7 @@ impl IDecoder for RawFailureDecoder {
     fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
         Err(DecodeError::Unsupported("raw layout".into()))
     }
-}
 
-impl IDecoderDng for RawFailureDecoder {
-    fn dng_metadata(&self) -> Result<Directory, DecodeError> {
-        Err(DecodeError::Unsupported("raw layout".into()))
-    }
-}
-
-impl IDecoderEncoding for RawFailureDecoder {
     fn encoding_metadata(&self) -> EncodingMetadata {
         EncodingMetadata {
             compression_id: Some(7),
@@ -303,6 +295,12 @@ impl IDecoderEncoding for RawFailureDecoder {
             tile_width: Some(256),
             tile_height: Some(256),
         }
+    }
+}
+
+impl IDecoderDng for RawFailureDecoder {
+    fn dng_metadata(&self) -> Result<Directory, DecodeError> {
+        Err(DecodeError::Unsupported("raw layout".into()))
     }
 }
 

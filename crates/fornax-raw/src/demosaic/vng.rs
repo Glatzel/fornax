@@ -12,9 +12,9 @@
 
 use generic_num::num;
 
-use super::LazyDemosaic;
+use super::protocol::{IDemosaicPlan, render_row_streaming};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const TERMS: [[i16; 6]; 64] = [
     [-2, -2, 0, -1, 1, 1],
@@ -125,14 +125,14 @@ struct NeighborStep {
 pub struct DemosaicVng;
 
 impl DemosaicVng {
-    /// Creates a streaming lazy VNG (3-color) or VNG4 (4-color split-green)
-    /// demosaicer.
-    pub fn lazy<'a, T>(
+    /// Creates a deferred row-streaming VNG (3-color) or VNG4 (4-color
+    /// split-green) demosaic plan.
+    pub fn plan<'a, T>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
         split_green: bool,
-    ) -> Result<VngLazy<'a, T>, DemosaicError>
+    ) -> Result<VngPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -141,7 +141,7 @@ impl DemosaicVng {
                 "VNG requires an image at least 2x2".into(),
             ));
         }
-        Ok(VngLazy {
+        Ok(VngPlan {
             raw: bayer.as_raw(),
             width: bayer.width(),
             height: bayer.height(),
@@ -152,8 +152,8 @@ impl DemosaicVng {
     }
 }
 
-/// Streaming row-strip VNG / VNG4 demosaicer.
-pub struct VngLazy<'a, T> {
+/// Deferred row-strip VNG / VNG4 demosaic plan.
+pub struct VngPlan<'a, T> {
     raw: &'a [T],
     width: u32,
     height: u32,
@@ -162,9 +162,20 @@ pub struct VngLazy<'a, T> {
     phases: [PhaseCode; 4],
 }
 
-impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for VngLazy<'_, T> {
+impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for VngPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        render_row_streaming(
+            self.width,
+            self.height,
+            |y0, out| self.fill_rows(y0, out),
+            post,
+        )
+    }
+}
+
+impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
         let width = self.width as usize;
         let height = self.height as usize;
@@ -180,9 +191,7 @@ impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for VngLazy<'_, T> {
             self.fill_rows_typed::<3>(y0, chunk_rows, width, height, out);
         }
     }
-}
 
-impl<T: RawFloat + Send + Sync> VngLazy<'_, T> {
     fn fill_rows_typed<const CHANNELS: usize>(
         &self,
         y0: usize,
@@ -498,18 +507,20 @@ mod tests {
         let mosaic = MonoImage::from_raw(width as u32, height as u32, samples).unwrap();
 
         let vng = DemosaicVng
-            .lazy(&mosaic, BayerPattern::RGGB, false)
+            .plan(&mosaic, BayerPattern::RGGB, false)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         insta::assert_snapshot!(
             "vng_3color_16x16_rggb_matches_snapshot",
             super::super::test_support::format_rgb_3dp(&vng)
         );
 
         let vng4 = DemosaicVng
-            .lazy(&mosaic, BayerPattern::RGGB, true)
+            .plan(&mosaic, BayerPattern::RGGB, true)
             .unwrap()
-            .collect();
+            .render()
+            .unwrap();
         insta::assert_snapshot!(
             "vng4_split_green_16x16_rggb_matches_snapshot",
             super::super::test_support::format_rgb_3dp(&vng4)
@@ -561,8 +572,16 @@ mod tests {
         }
         let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
 
-        let vng = DemosaicVng.lazy(&mosaic, pattern, false).unwrap().collect();
-        let vng4 = DemosaicVng.lazy(&mosaic, pattern, true).unwrap().collect();
+        let vng = DemosaicVng
+            .plan(&mosaic, pattern, false)
+            .unwrap()
+            .render()
+            .unwrap();
+        let vng4 = DemosaicVng
+            .plan(&mosaic, pattern, true)
+            .unwrap()
+            .render()
+            .unwrap();
 
         // 4-color VNG4 averages G1 and G2 cleanly to 2.0 everywhere.
         for y in 0..height {
@@ -620,9 +639,10 @@ mod tests {
                         .collect::<Vec<_>>();
                     let mosaic = MonoImage::from_raw(width, height, samples).unwrap();
                     let out = DemosaicVng
-                        .lazy(&mosaic, pattern, split_green)
+                        .plan(&mosaic, pattern, split_green)
                         .unwrap()
-                        .collect();
+                        .render()
+                        .unwrap();
                     for y in 0..height {
                         for x in 0..width {
                             let [ro, go, bo] = out.get_pixel(x, y).0;
@@ -652,9 +672,10 @@ mod tests {
         for split_green in [false, true] {
             for pattern in BayerPattern::ALL {
                 let out = DemosaicVng
-                    .lazy(&mosaic, pattern, split_green)
+                    .plan(&mosaic, pattern, split_green)
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
                 for y in 2..height - 2 {
                     for x in 2..width - 2 {
                         let expected = value(x, y);
@@ -680,17 +701,19 @@ mod tests {
         for split_green in [false, true] {
             let m32 = MonoImage::from_raw(width, height, base_f32.clone()).unwrap();
             let o32 = DemosaicVng
-                .lazy(&m32, BayerPattern::RGGB, split_green)
+                .plan(&m32, BayerPattern::RGGB, split_green)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
 
             for &scale in &[1.0e-12_f32, 1.0e-4, 1.0e4, 1.0e12] {
                 let scaled = base_f32.iter().map(|&v| v * scale).collect();
                 let ms = MonoImage::from_raw(width, height, scaled).unwrap();
                 let os = DemosaicVng
-                    .lazy(&ms, BayerPattern::RGGB, split_green)
+                    .plan(&ms, BayerPattern::RGGB, split_green)
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
                 for (a, b) in os.as_raw().iter().zip(o32.as_raw().iter()) {
                     let expected = *b * scale;
                     let tol = 1.0e-5 * expected.abs().max(scale);
@@ -704,9 +727,10 @@ mod tests {
             let negated = base_f32.iter().map(|&v| -v).collect();
             let mn = MonoImage::from_raw(width, height, negated).unwrap();
             let on = DemosaicVng
-                .lazy(&mn, BayerPattern::RGGB, split_green)
+                .plan(&mn, BayerPattern::RGGB, split_green)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             for (a, b) in on.as_raw().iter().zip(o32.as_raw().iter()) {
                 assert!((*a + *b).abs() <= 1.0e-5, "sign symmetry: {a} vs -{b}");
             }
@@ -715,9 +739,10 @@ mod tests {
             let shifted = base_f32.iter().map(|&v| v + shift).collect();
             let msh = MonoImage::from_raw(width, height, shifted).unwrap();
             let osh = DemosaicVng
-                .lazy(&msh, BayerPattern::RGGB, split_green)
+                .plan(&msh, BayerPattern::RGGB, split_green)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             for (a, b) in osh.as_raw().iter().zip(o32.as_raw().iter()) {
                 let expected = *b + shift;
                 assert!((*a - expected).abs() <= 2.0e-5, "shift: {a} vs {expected}");
@@ -725,9 +750,10 @@ mod tests {
 
             let m64 = MonoImage::from_raw(width, height, base_f64.clone()).unwrap();
             let o64 = DemosaicVng
-                .lazy(&m64, BayerPattern::GBRG, split_green)
+                .plan(&m64, BayerPattern::GBRG, split_green)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             let scale64 = 1.0e12_f64;
             let ms64 = MonoImage::from_raw(
                 width,
@@ -736,9 +762,10 @@ mod tests {
             )
             .unwrap();
             let os64 = DemosaicVng
-                .lazy(&ms64, BayerPattern::GBRG, split_green)
+                .plan(&ms64, BayerPattern::GBRG, split_green)
                 .unwrap()
-                .collect();
+                .render()
+                .unwrap();
             for (a, b) in os64.as_raw().iter().zip(o64.as_raw().iter()) {
                 let expected = *b * scale64;
                 let tol = 1.0e-11 * expected.abs().max(scale64);
@@ -761,17 +788,20 @@ mod tests {
         for split_green in [false, true] {
             for pattern in BayerPattern::ALL {
                 let o_base = DemosaicVng
-                    .lazy(&m_base, pattern, split_green)
+                    .plan(&m_base, pattern, split_green)
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
                 let o_h = DemosaicVng
-                    .lazy(&m_h, flip_pattern_h(pattern), split_green)
+                    .plan(&m_h, flip_pattern_h(pattern), split_green)
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
                 let o_v = DemosaicVng
-                    .lazy(&m_v, flip_pattern_v(pattern), split_green)
+                    .plan(&m_v, flip_pattern_v(pattern), split_green)
                     .unwrap()
-                    .collect();
+                    .render()
+                    .unwrap();
 
                 for y in 0..height as u32 {
                     for x in 0..width as u32 {
@@ -804,25 +834,25 @@ mod tests {
             for (w, h) in [(2_u32, 2_u32), (3, 3), (5, 7), (15, 11)] {
                 let samples = seeded_mosaic::<f32>(w as usize, h as usize, 0x5449_4E59);
                 let mosaic = MonoImage::from_raw(w, h, samples).unwrap();
-                let lazy = DemosaicVng
-                    .lazy(&mosaic, BayerPattern::GRBG, split_green)
+                let plan = DemosaicVng
+                    .plan(&mosaic, BayerPattern::GRBG, split_green)
                     .unwrap();
-                let full = lazy.collect();
-                assert!(full.as_raw().iter().all(|v| v.is_finite()));
 
                 let stride = w as usize * 3;
-                let mut chunked = vec![0.0_f32; full.as_raw().len()];
+                let mut chunked = vec![0.0_f32; w as usize * h as usize * 3];
                 for y0 in (0..h as usize).step_by(2) {
                     let rows = 2.min(h as usize - y0);
-                    lazy.fill_rows(y0, &mut chunked[y0 * stride..(y0 + rows) * stride]);
+                    plan.fill_rows(y0, &mut chunked[y0 * stride..(y0 + rows) * stride]);
                 }
+                let full = plan.render().unwrap();
+                assert!(full.as_raw().iter().all(|v| v.is_finite()));
                 assert_eq!(full.as_raw(), &chunked);
             }
 
             for (w, h) in [(1_u32, 8_u32), (8, 1)] {
                 let mosaic = MonoImage::from_raw(w, h, vec![0.0_f32; (w * h) as usize]).unwrap();
                 assert!(matches!(
-                    DemosaicVng.lazy(&mosaic, BayerPattern::GBRG, split_green),
+                    DemosaicVng.plan(&mosaic, BayerPattern::GBRG, split_green),
                     Err(DemosaicError::InvalidInput(_))
                 ));
             }

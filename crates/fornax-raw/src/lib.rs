@@ -32,6 +32,7 @@ pub use error::{
     RawError, RawValidationError,
 };
 pub use format::RawFormat;
-pub use fornax_core::{MonoImage, RgbImage};
+pub use fornax_core::{MonoImage, Rect, RgbImage};
+pub use fornax_io::{ByteOrder, ByteSource};
 pub use metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
 pub use primitive::{CroppedMosaic, NormalizedMosaic, RawFloat, RawMosaic};

@@ -311,17 +311,8 @@ const fn merge_bool(cli_true: bool, configured: Option<bool>) -> bool {
 }
 
 fn parse_demosaic(name: &str) -> Result<Demosaic, ConfigError> {
-    match name.to_ascii_lowercase().as_str() {
-        "amaze" => Ok(Demosaic::amaze()),
-        "dht" => Ok(Demosaic::dht()),
-        "linear" => Ok(Demosaic::Linear),
-        "lmmse" => Ok(Demosaic::lmmse()),
-        "ppg" => Ok(Demosaic::Ppg),
-        "rcd" => Ok(Demosaic::rcd()),
-        "vng" => Ok(Demosaic::Vng),
-        "vng4" => Ok(Demosaic::Vng4),
-        _ => Err(ConfigError::UnknownDemosaic(name.to_owned())),
-    }
+    name.parse::<Demosaic>()
+        .map_err(|_| ConfigError::UnknownDemosaic(name.to_owned()))
 }
 
 #[cfg(test)]

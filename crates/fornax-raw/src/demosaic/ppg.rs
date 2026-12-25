@@ -8,24 +8,35 @@
 
 use generic_num::num;
 
-use super::LazyDemosaic;
+use super::protocol::{IDemosaicPlan, render_row_streaming};
 use crate::error::DemosaicError;
-use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
+use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat, RgbImage};
 
 const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
 
-pub struct PpgLazy<'a, T> {
+pub struct PpgPlan<'a, T> {
     raw: &'a [T],
     width: u32,
     height: u32,
     pattern: BayerPattern,
 }
 
-impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for PpgLazy<'_, T> {
+impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for PpgPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        render_row_streaming(
+            self.width,
+            self.height,
+            |y0, out| self.fill_rows(y0, out),
+            post,
+        )
+    }
+}
+
+impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
         let width = self.width as usize;
         let height = self.height as usize;
@@ -51,9 +62,7 @@ impl<T: RawFloat + Send + Sync> LazyDemosaic<T> for PpgLazy<'_, T> {
             self.fill_row(y0 + dy, g_y_start, &green_strip, row);
         }
     }
-}
 
-impl<T: RawFloat + Send + Sync> PpgLazy<'_, T> {
     fn fill_row(&self, y: usize, g_y_start: usize, green_strip: &[T], out: &mut [T]) {
         let yu = y as u32;
         for (x, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -270,11 +279,11 @@ const fn horizontal_color(green_channel: BayerChannel) -> usize {
 pub struct DemosaicPpg;
 
 impl DemosaicPpg {
-    pub fn lazy<'a, T>(
+    pub fn plan<'a, T>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<PpgLazy<'a, T>, DemosaicError>
+    ) -> Result<PpgPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -283,7 +292,7 @@ impl DemosaicPpg {
                 "PPG requires an image at least 3x3".into(),
             ));
         }
-        Ok(PpgLazy {
+        Ok(PpgPlan {
             raw: bayer.as_raw(),
             width: bayer.width(),
             height: bayer.height(),
@@ -319,7 +328,7 @@ mod tests {
             [192.0, 24.0, 204.0, 36.0, 216.0, 48.0, 228.0, 60.0, 240.0],
         ];
         let image = MonoImage::from_raw(9, 9, input.into_iter().flatten().collect()).unwrap();
-        let output = DemosaicPpg.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicPpg.plan(&image, BayerPattern::RGGB)?.render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -328,7 +337,7 @@ mod tests {
     fn uniform_mosaic_has_neutral_rgb_output() -> mischief::Result<()> {
         let image = MonoImage::from_raw(8, 8, vec![0.25_f32; 64]).unwrap();
         for pattern in BayerPattern::ALL {
-            let output = DemosaicPpg.lazy(&image, pattern)?.collect();
+            let output = DemosaicPpg.plan(&image, pattern)?.render()?;
             assert!(
                 output
                     .as_raw()
@@ -346,7 +355,7 @@ mod tests {
             .collect::<Vec<_>>();
         let image = MonoImage::from_raw(9, 9, samples).unwrap();
         for pattern in BayerPattern::ALL {
-            let output = DemosaicPpg.lazy(&image, pattern)?.collect();
+            let output = DemosaicPpg.plan(&image, pattern)?.render()?;
             for y in 0..image.height() {
                 for x in 0..image.width() {
                     let color = sensor_color(pattern.channel_at(x, y));
@@ -367,18 +376,18 @@ mod tests {
             .map(|sample| sample as f32 / 71.0)
             .collect::<Vec<_>>();
         let image = MonoImage::from_raw(8, 9, samples).unwrap();
-        let lazy = DemosaicPpg.lazy(&image, BayerPattern::GRBG)?;
-        let whole = lazy.collect();
+        let plan = DemosaicPpg.plan(&image, BayerPattern::GRBG)?;
 
         let mut rows = vec![0.0; 8 * 3 * 9];
-        lazy.fill_rows(0, &mut rows);
-        assert_eq!(whole.as_raw(), &rows);
+        plan.fill_rows(0, &mut rows);
 
         let mut single_rows = vec![0.0; 8 * 3 * 9];
         let row_stride = 8 * 3;
         for y in 0..9 {
-            lazy.fill_rows(y, &mut single_rows[y * row_stride..(y + 1) * row_stride]);
+            plan.fill_rows(y, &mut single_rows[y * row_stride..(y + 1) * row_stride]);
         }
+        let whole = plan.render()?;
+        assert_eq!(whole.as_raw(), &rows);
         assert_eq!(whole.as_raw(), &single_rows);
         Ok(())
     }
@@ -393,7 +402,7 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                DemosaicPpg.lazy(&image, BayerPattern::RGGB),
+                DemosaicPpg.plan(&image, BayerPattern::RGGB),
                 Err(DemosaicError::InvalidInput(_))
             ));
         }
@@ -418,7 +427,7 @@ mod tests {
         for pattern in BayerPattern::ALL {
             for value in [-0.25_f32, 0.0_f32, 4.0_f32] {
                 let image = MonoImage::from_raw(16, 16, vec![value; 256]).unwrap();
-                let output = DemosaicPpg.lazy(&image, pattern)?.collect();
+                let output = DemosaicPpg.plan(&image, pattern)?.render()?;
                 assert!(
                     output
                         .as_raw()
@@ -428,7 +437,7 @@ mod tests {
             }
             for value in [-0.25_f64, 0.0_f64, 1.0e4_f64] {
                 let image = MonoImage::from_raw(16, 16, vec![value; 256]).unwrap();
-                let output = DemosaicPpg.lazy(&image, pattern)?.collect();
+                let output = DemosaicPpg.plan(&image, pattern)?.render()?;
                 assert!(
                     output
                         .as_raw()
@@ -453,7 +462,7 @@ mod tests {
             })
             .collect();
         let image = MonoImage::from_raw(width, height, samples).unwrap();
-        let output = DemosaicPpg.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicPpg.plan(&image, BayerPattern::RGGB)?.render()?;
         for y in 0..height {
             for x in 0..width {
                 for ch in output.get_pixel(x, y).0 {
@@ -478,7 +487,7 @@ mod tests {
     #[test]
     fn positive_scale_equivariance_holds_in_f32_and_f64() -> mischief::Result<()> {
         let base_f32: MonoImage<f32> = seeded_mosaic(24, 24, -0.5, 2.5);
-        let base_out_f32 = DemosaicPpg.lazy(&base_f32, BayerPattern::GBRG)?.collect();
+        let base_out_f32 = DemosaicPpg.plan(&base_f32, BayerPattern::GBRG)?.render()?;
         for scale in [1.0e-4_f32, 1.0e-1, 10.0, 1.0e4] {
             let scaled = MonoImage::from_raw(
                 24,
@@ -486,7 +495,7 @@ mod tests {
                 base_f32.as_raw().iter().map(|v| *v * scale).collect(),
             )
             .unwrap();
-            let out = DemosaicPpg.lazy(&scaled, BayerPattern::GBRG)?.collect();
+            let out = DemosaicPpg.plan(&scaled, BayerPattern::GBRG)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f32.as_raw()) {
                 let expected = *b * scale;
                 let tol = 1.0e-5 * expected.abs().max(scale);
@@ -498,7 +507,7 @@ mod tests {
         }
 
         let base_f64: MonoImage<f64> = seeded_mosaic(24, 24, -0.5, 2.5);
-        let base_out_f64 = DemosaicPpg.lazy(&base_f64, BayerPattern::GBRG)?.collect();
+        let base_out_f64 = DemosaicPpg.plan(&base_f64, BayerPattern::GBRG)?.render()?;
         for scale in [1.0e-6_f64, 1.0e6] {
             let scaled = MonoImage::from_raw(
                 24,
@@ -506,7 +515,7 @@ mod tests {
                 base_f64.as_raw().iter().map(|v| *v * scale).collect(),
             )
             .unwrap();
-            let out = DemosaicPpg.lazy(&scaled, BayerPattern::GBRG)?.collect();
+            let out = DemosaicPpg.plan(&scaled, BayerPattern::GBRG)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f64.as_raw()) {
                 let expected = *b * scale;
                 let tol = 1.0e-11 * expected.abs().max(scale);
@@ -522,7 +531,7 @@ mod tests {
     #[test]
     fn shift_invariance_holds_in_f32_and_f64() -> mischief::Result<()> {
         let base_f32: MonoImage<f32> = seeded_mosaic(24, 24, -0.25, 1.5);
-        let base_out_f32 = DemosaicPpg.lazy(&base_f32, BayerPattern::BGGR)?.collect();
+        let base_out_f32 = DemosaicPpg.plan(&base_f32, BayerPattern::BGGR)?.render()?;
         for shift in [-0.37_f32, 12.5_f32] {
             let shifted = MonoImage::from_raw(
                 24,
@@ -530,7 +539,7 @@ mod tests {
                 base_f32.as_raw().iter().map(|v| *v + shift).collect(),
             )
             .unwrap();
-            let out = DemosaicPpg.lazy(&shifted, BayerPattern::BGGR)?.collect();
+            let out = DemosaicPpg.plan(&shifted, BayerPattern::BGGR)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f32.as_raw()) {
                 let expected = *b + shift;
                 let tol = 2.0e-5 * expected.abs().max(1.0);
@@ -542,7 +551,7 @@ mod tests {
         }
 
         let base_f64: MonoImage<f64> = seeded_mosaic(24, 24, -0.25, 1.5);
-        let base_out_f64 = DemosaicPpg.lazy(&base_f64, BayerPattern::BGGR)?.collect();
+        let base_out_f64 = DemosaicPpg.plan(&base_f64, BayerPattern::BGGR)?.render()?;
         for shift in [-0.37_f64, 12.5_f64] {
             let shifted = MonoImage::from_raw(
                 24,
@@ -550,7 +559,7 @@ mod tests {
                 base_f64.as_raw().iter().map(|v| *v + shift).collect(),
             )
             .unwrap();
-            let out = DemosaicPpg.lazy(&shifted, BayerPattern::BGGR)?.collect();
+            let out = DemosaicPpg.plan(&shifted, BayerPattern::BGGR)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f64.as_raw()) {
                 let expected = *b + shift;
                 assert!(
@@ -581,8 +590,8 @@ mod tests {
             (BayerPattern::BGGR, BayerPattern::GRBG),
             (BayerPattern::GRBG, BayerPattern::BGGR),
         ] {
-            let out = DemosaicPpg.lazy(&base, pattern)?.collect();
-            let out_flip = DemosaicPpg.lazy(&flipped, flipped_pattern)?.collect();
+            let out = DemosaicPpg.plan(&base, pattern)?.render()?;
+            let out_flip = DemosaicPpg.plan(&flipped, flipped_pattern)?.render()?;
             for y in 0..height {
                 for x in 0..width {
                     let a = out.get_pixel(x, y).0;

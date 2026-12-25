@@ -4,6 +4,8 @@ mod opcodes;
 mod process_metadata;
 mod transforms;
 
+use std::path::Path;
+
 use fornax_codec::{ByteOrder, DecodeCompression, ICodecDecode, Predictor, SampleFormat};
 use fornax_tiff::constants::{PhotometricInterpretation, TiffTag};
 use fornax_tiff::raster::{RasterRequest, TiffCompressionError, resolve_tiff_compression};
@@ -14,11 +16,11 @@ use fornax_tiff::{Directory, DirectoryLookup, ParsedTiff, Tag, TiffSource};
 pub use process_metadata::process_metadata_from_dng_metadata;
 
 use crate::dng::constants::{DngCompressionMethod, DngPhotometricInterpretation};
-use crate::dng::metadata::DngTag;
+use crate::dng::metadata::{DngTag, IDecoderDng};
 use crate::dng::sample_buffer::into_raw_mosaic;
 use crate::error::DecodeError;
 use crate::metadata::{EncodingMetadata, EncodingSampleFormat, ProcessMetadata};
-use crate::protocol::IDecoderEncoding;
+use crate::protocol::IDecoder;
 use crate::{CroppedMosaic, RawFloat, RawMosaic, crop_and_cast};
 
 #[derive(Clone, Debug)]
@@ -125,8 +127,32 @@ impl DngImage {
     }
 }
 
-impl IDecoderEncoding for DngImage {
+impl IDecoder for DngImage {
+    fn decode(input: &Path) -> Result<Self, DecodeError> {
+        let source = TiffSource::from_path(input).map_err(|error| {
+            DecodeError::Other(format!("opening {} failed: {error}", input.display()).into())
+        })?;
+        Self::parse_source(source)
+    }
+
+    fn raw_mosaic(&self) -> Result<RawMosaic, DecodeError> { Self::raw_mosaic(self) }
+
+    fn cropped_mosaic<T>(&self) -> Result<CroppedMosaic<T>, DecodeError>
+    where
+        T: RawFloat,
+    {
+        Self::cropped_mosaic(self)
+    }
+
+    fn process_metadata(&self) -> Result<ProcessMetadata, DecodeError> {
+        Self::process_metadata(self)
+    }
+
     fn encoding_metadata(&self) -> EncodingMetadata { Self::encoding_metadata(self) }
+}
+
+impl IDecoderDng for DngImage {
+    fn dng_metadata(&self) -> Result<Directory, DecodeError> { Self::dng_metadata(self) }
 }
 
 fn select_raw_ifd(parsed: &ParsedTiff) -> Result<usize, DecodeError> {
@@ -286,6 +312,7 @@ fn codec_decode_error(error: fornax_codec::CodecError) -> DecodeError {
     match error {
         fornax_codec::CodecError::InvalidInput(detail) => DecodeError::InvalidInput(detail),
         fornax_codec::CodecError::Unsupported(detail) => DecodeError::Unsupported(detail),
+        other => DecodeError::Other(other.to_string().into()),
     }
 }
 
@@ -408,6 +435,7 @@ where
         ValueAccessError::Overflow => corrupt(format!(
             "{tag} contains a value too large for this platform"
         )),
+        other => corrupt(format!("{tag}: {other}")),
     })
 }
 

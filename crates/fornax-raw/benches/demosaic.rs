@@ -2,7 +2,7 @@ mod support;
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use fornax_devtool::{BenchParams, BenchSampleBits};
-use fornax_raw::demosaic::{Demosaic, IDemosaic, LazyDemosaic};
+use fornax_raw::demosaic::{Demosaic, IDemosaic, IDemosaicPlan};
 use fornax_raw::{BayerPattern, MonoImage, RawFloat};
 use support::synthetic_mono_image;
 fn selected_algorithm() -> Vec<(String, Demosaic)> {
@@ -17,17 +17,9 @@ fn selected_algorithm() -> Vec<(String, Demosaic)> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| {
-            let algorithm = match name {
-                "amaze" => Demosaic::amaze(),
-                "dht" => Demosaic::dht(),
-                "linear" => Demosaic::Linear,
-                "lmmse" => Demosaic::lmmse(),
-                "ppg" => Demosaic::Ppg,
-                "rcd" => Demosaic::rcd(),
-                "vng" => Demosaic::Vng,
-                "vng4" => Demosaic::Vng4,
-                _ => panic!("Unknown demosaic algorithm: {name}"),
-            };
+            let algorithm = name
+                .parse::<Demosaic>()
+                .unwrap_or_else(|_| panic!("Unknown demosaic algorithm: {name}"));
 
             (name.to_owned(), algorithm)
         })
@@ -45,10 +37,10 @@ fn bench_methods<D, T>(
 {
     c.bench_function(name, |b| {
         b.iter(|| {
-            let lazy = demosaic
+            let plan = demosaic
                 .demosaic(black_box(&image), BayerPattern::RGGB)
                 .unwrap();
-            pool.install(|| black_box(lazy.collect()))
+            pool.install(|| black_box(plan.render().unwrap()))
         });
     });
 }

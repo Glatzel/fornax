@@ -14,6 +14,7 @@ use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 /// assert_eq!("nrw".parse(), Ok(RawFormat::Nrw));
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, AsRefStr, Display, EnumString, IntoStaticStr)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
 pub enum RawFormat {
     /// Adobe Digital Negative.

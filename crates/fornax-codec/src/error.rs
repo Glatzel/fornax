@@ -12,6 +12,7 @@ use crate::SampleBufferError;
 /// ```
 #[derive(Clone, Debug, Eq, IDiagnosis, PartialEq)]
 #[diagnosis(display, error)]
+#[non_exhaustive]
 pub enum CodecError {
     /// The encoded payload or requested sample layout is malformed.
     InvalidInput(#[diagnosis(description)] Box<str>),

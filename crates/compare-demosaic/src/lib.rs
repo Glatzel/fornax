@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use clap_verbosity_flag::Verbosity;
-use fornax_raw::demosaic::{Demosaic, IDemosaic, LazyDemosaic};
+use fornax_raw::demosaic::{Demosaic, IDemosaic, IDemosaicPlan};
 use fornax_raw::{BayerPattern, MonoImage, RgbImage};
 use fornax_tiff::image::{TiffImage, TypedTiffImage};
 use fornax_tiff::writer::TiffWriteOptions;
@@ -204,7 +204,7 @@ pub fn demosaic_tiff(
     };
 
     let (width, height) = mono.dimensions();
-    let rgb: RgbImage<f32> = method.to_demosaic().demosaic(&mono, pattern)?.collect();
+    let rgb: RgbImage<f32> = method.to_demosaic().demosaic(&mono, pattern)?.render()?;
 
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)

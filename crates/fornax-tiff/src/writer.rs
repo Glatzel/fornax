@@ -285,7 +285,7 @@ fn seek_error(error: std::io::Error) -> TiffError {
     TiffError::new(format!("seeking TIFF failed: {error}"))
 }
 
-#[cfg(feature = "raster")]
+#[cfg(feature = "image-io")]
 mod image_write {
     use std::io::{Seek, Write};
 
@@ -485,7 +485,7 @@ mod image_write {
 
             dir.write_tag(
                 TiffTag::Compression,
-                u16::from(compression_method(options.compression)),
+                u16::from(compression_method(options.compression)?),
             )?;
             dir.write_tag(TiffTag::PhotometricInterpretation, u16::from(photometric))?;
             dir.write_tag(TiffTag::PlanarConfiguration, u16::from(planar))?;
@@ -507,6 +507,11 @@ mod image_write {
                 Predictor::None => 1_u16,
                 Predictor::HorizontalInteger | Predictor::HorizontalIntegerStrided { .. } => 2_u16,
                 Predictor::FloatingPoint { .. } => 3_u16,
+                _ => {
+                    return Err(TiffIoError::Unsupported(
+                        "unsupported TIFF predictor".into(),
+                    ));
+                }
             };
             if predictor_tag != 1 {
                 dir.write_tag(TiffTag::Predictor, predictor_tag)?;
@@ -691,8 +696,10 @@ mod image_write {
         Ok(())
     }
 
-    const fn compression_method(compression: EncodeCompression) -> CompressionMethod {
-        match compression {
+    fn compression_method(
+        compression: EncodeCompression,
+    ) -> Result<CompressionMethod, TiffIoError> {
+        Ok(match compression {
             EncodeCompression::Uncompressed => CompressionMethod::Uncompressed,
             EncodeCompression::LosslessJpeg => CompressionMethod::LosslessJpeg,
             EncodeCompression::Deflate => CompressionMethod::Deflate,
@@ -702,11 +709,16 @@ mod image_write {
             EncodeCompression::PackBits => CompressionMethod::PackBits,
             #[cfg(feature = "zstd")]
             EncodeCompression::Zstd { .. } => CompressionMethod::Zstd,
-        }
+            _ => {
+                return Err(TiffIoError::Unsupported(
+                    "unsupported TIFF compression".into(),
+                ));
+            }
+        })
     }
 }
 
-#[cfg(feature = "raster")]
+#[cfg(feature = "image-io")]
 pub use image_write::{TiffWriteOptions, WriteStorage};
 
 #[cfg(test)]

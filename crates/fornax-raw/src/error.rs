@@ -34,6 +34,7 @@ pub enum MetadataValidationError {
 /// ```
 #[derive(Clone, Debug, IDiagnosis, PartialEq, Eq)]
 #[diagnosis(display, error)]
+#[non_exhaustive]
 pub enum RawError {
     #[diagnosis(description = "invalid RAW input: {0}")]
     InvalidInput(Box<str>),

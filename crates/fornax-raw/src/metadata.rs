@@ -129,7 +129,6 @@ pub enum MetadataSource {
 impl IPostProcessMetadata for ProcessMetadata {
     fn bayer_pattern(&self) -> BayerPattern { self.bayer_pattern }
     fn color_calibration(&self) -> &ColorCalibration { &self.color_calibration }
-    fn levels(&self) -> &Levels { &self.levels }
 }
 
 /// Black and white levels for a single-sample Bayer RAW image.
@@ -284,6 +283,7 @@ pub enum WhiteSource {
 
 /// White point request for [`ColorCalibration::resolve`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WhiteSpec {
     /// Camera response to the white (camera-native, post-AB space).
     Neutral(Array3),
@@ -415,15 +415,19 @@ impl ColorCalibration {
 
     pub const fn as_shot_source(&self) -> WhiteSource { self.as_shot_source }
 
+    /// Returns the resolved as-shot white specification.
+    pub const fn as_shot(&self) -> WhiteSpec { self.as_shot }
+
     /// True when no usable matrices exist and `resolve` falls back to
     /// "camera is sRGB-primaries".
     pub const fn is_fallback(&self) -> bool { self.profiles.is_empty() }
 
-    /// Build the transforms for a white point. Cheap enough to call per edit
-    /// (as-shot, user CCT, click-to-gray).
-    pub fn resolve(&self) -> ColorTransform {
-        let white = self.as_shot;
+    /// Build the transforms for the as-shot white point.
+    pub fn resolve(&self) -> ColorTransform { self.resolve_with(self.as_shot) }
 
+    /// Build the transforms for an explicit white point. Cheap enough to call
+    /// per edit (as-shot, user CCT, click-to-gray).
+    pub fn resolve_with(&self, white: WhiteSpec) -> ColorTransform {
         if self.profiles.is_empty() {
             return self.resolve_fallback(white);
         }

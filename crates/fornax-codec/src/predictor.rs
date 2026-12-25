@@ -12,6 +12,7 @@ use crate::request::{ByteOrder, SampleFormat};
 /// assert_eq!(fornax_codec::Predictor::None, fornax_codec::Predictor::None);
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Predictor {
     /// Samples are not predicted.
     None,

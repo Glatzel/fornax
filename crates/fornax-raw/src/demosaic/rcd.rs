@@ -4,15 +4,13 @@
 //! RCD 2.3 directional discrimination and color-difference formulation, adapted
 //! for signed, unclamped, scale-equivariant linear Bayer mosaics.
 
-use std::sync::Mutex;
-
 use generic_num::num;
 use rayon::prelude::*;
 
+use super::RcdOptions;
 use super::numerics::normalization_scale;
 use super::ppg::DemosaicPpg;
-use super::protocol::apply_post_in_place;
-use super::{LazyDemosaic, RcdOptions};
+use super::protocol::{IDemosaicPlan, apply_post_in_place};
 use crate::error::DemosaicError;
 use crate::{BayerPattern, MonoImage, RawFloat, RgbImage};
 
@@ -20,56 +18,22 @@ const BORDER: usize = 10;
 const MARGIN: usize = 9;
 const MIN_TILE_SIZE: usize = 2 * BORDER + 2;
 
-pub struct RcdLazy<'a, T: RawFloat> {
+pub struct RcdPlan<'a, T: RawFloat> {
     bayer: &'a MonoImage<T>,
     pattern: BayerPattern,
     options: RcdOptions,
-    image: Mutex<Option<RgbImage<T>>>,
 }
 
-impl<T> LazyDemosaic<T> for RcdLazy<'_, T>
+impl<T> IDemosaicPlan<T> for RcdPlan<'_, T>
 where
     T: RawFloat + Send + Sync,
 {
     fn dimensions(&self) -> (u32, u32) { self.bayer.dimensions() }
 
-    fn fill_rows(&self, y0: usize, out: &mut [T]) {
-        let mut cache = self
-            .image
-            .lock()
-            .expect("RCD image cache mutex should not be poisoned");
-        let image = cache.get_or_insert_with(|| {
-            render(self.bayer, self.pattern, self.options)
-                .expect("RCD lazy construction already validated the input")
-        });
-        let row_stride = image.width() as usize * 3;
-        let start = y0 * row_stride;
-        let end = start + out.len();
-        out.copy_from_slice(&image.as_raw()[start..end]);
-    }
-
-    fn collect_with(&self, post: impl Fn(usize, &mut [T]) + Sync) -> RgbImage<T> {
-        let mut image = self
-            .image
-            .lock()
-            .expect("RCD image cache mutex should not be poisoned")
-            .take()
-            .unwrap_or_else(|| {
-                render(self.bayer, self.pattern, self.options)
-                    .expect("RCD lazy construction already validated the input")
-            });
+    fn render_with(self, post: impl Fn(&mut [T]) + Sync) -> Result<RgbImage<T>, DemosaicError> {
+        let mut image = render(self.bayer, self.pattern, self.options)?;
         apply_post_in_place(&mut image, post);
-        image
-    }
-}
-
-impl<T: RawFloat> RcdLazy<'_, T> {
-    #[cfg(test)]
-    fn cached_image_is_absent(&self) -> bool {
-        self.image
-            .lock()
-            .expect("RCD image cache mutex should not be poisoned")
-            .is_none()
+        Ok(image)
     }
 }
 
@@ -78,23 +42,23 @@ pub struct DemosaicRcd;
 
 impl DemosaicRcd {
     #[cfg(test)]
-    pub fn lazy<'a, T>(
+    pub fn plan<'a, T>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
-    ) -> Result<RcdLazy<'a, T>, DemosaicError>
+    ) -> Result<RcdPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
-        self.lazy_with_options(bayer, pattern, RcdOptions::DEFAULT)
+        self.plan_with_options(bayer, pattern, RcdOptions::DEFAULT)
     }
 
-    pub fn lazy_with_options<'a, T>(
+    pub fn plan_with_options<'a, T>(
         &self,
         bayer: &'a MonoImage<T>,
         pattern: BayerPattern,
         options: RcdOptions,
-    ) -> Result<RcdLazy<'a, T>, DemosaicError>
+    ) -> Result<RcdPlan<'a, T>, DemosaicError>
     where
         T: RawFloat + Send + Sync,
     {
@@ -107,12 +71,10 @@ impl DemosaicRcd {
                 .into(),
             ));
         }
-        let image = render(bayer, pattern, options)?;
-        Ok(RcdLazy {
+        Ok(RcdPlan {
             bayer,
             pattern,
             options,
-            image: Mutex::new(Some(image)),
         })
     }
 }
@@ -125,7 +87,7 @@ fn render<T>(
 where
     T: RawFloat + Send + Sync,
 {
-    let mut image = DemosaicPpg.lazy(bayer, pattern)?.collect();
+    let mut image = DemosaicPpg.plan(bayer, pattern)?.render()?;
     if image.width() >= (2 * BORDER) as u32 && image.height() >= (2 * BORDER) as u32 {
         process_image(
             bayer.as_raw(),
@@ -709,7 +671,7 @@ mod tests {
     #[test]
     fn fixed_24x24_rggb_mosaic_matches_snapshot() -> mischief::Result<()> {
         let image: MonoImage<f32> = seeded_mosaic(24, 24, -0.5, 2.5);
-        let output = DemosaicRcd.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicRcd.plan(&image, BayerPattern::RGGB)?.render()?;
         insta::assert_snapshot!(crate::demosaic::test_support::format_rgb_3dp(&output));
         Ok(())
     }
@@ -719,7 +681,7 @@ mod tests {
         for pattern in BayerPattern::ALL {
             for value in [-0.25_f32, 0.0_f32, 0.25_f32, 4.0_f32] {
                 let image = MonoImage::from_raw(32, 32, vec![value; 32 * 32]).unwrap();
-                let output = DemosaicRcd.lazy(&image, pattern)?.collect();
+                let output = DemosaicRcd.plan(&image, pattern)?.render()?;
                 assert!(
                     output
                         .as_raw()
@@ -730,7 +692,7 @@ mod tests {
             }
             for value in [-0.25_f64, 0.0_f64, 1.0e4_f64] {
                 let image = MonoImage::from_raw(32, 32, vec![value; 32 * 32]).unwrap();
-                let output = DemosaicRcd.lazy(&image, pattern)?.collect();
+                let output = DemosaicRcd.plan(&image, pattern)?.render()?;
                 assert!(
                     output
                         .as_raw()
@@ -750,7 +712,7 @@ mod tests {
                 })
                 .collect();
             let image = MonoImage::from_raw(32, 32, colored).unwrap();
-            let output = DemosaicRcd.lazy(&image, pattern)?.collect();
+            let output = DemosaicRcd.plan(&image, pattern)?.render()?;
             for y in 0..32_u32 {
                 for x in 0..32_u32 {
                     let px = output.get_pixel(x, y).0;
@@ -776,7 +738,7 @@ mod tests {
             })
             .collect();
         let image = MonoImage::from_raw(width, height, samples).unwrap();
-        let output = DemosaicRcd.lazy(&image, BayerPattern::RGGB)?.collect();
+        let output = DemosaicRcd.plan(&image, BayerPattern::RGGB)?.render()?;
         for y in 0..height {
             for x in 0..width {
                 for ch in output.get_pixel(x, y).0 {
@@ -801,7 +763,7 @@ mod tests {
     #[test]
     fn positive_scale_equivariance_holds_in_f32_and_f64() -> mischief::Result<()> {
         let base_f32: MonoImage<f32> = seeded_mosaic(32, 32, -0.5, 2.5);
-        let base_out_f32 = DemosaicRcd.lazy(&base_f32, BayerPattern::GBRG)?.collect();
+        let base_out_f32 = DemosaicRcd.plan(&base_f32, BayerPattern::GBRG)?.render()?;
         for scale in [1.0e-4_f32, 1.0e-2, 1.0e2, 1.0e4, 1.0e12, 1.0e-12] {
             let scaled = MonoImage::from_raw(
                 32,
@@ -809,7 +771,7 @@ mod tests {
                 base_f32.as_raw().iter().map(|v| *v * scale).collect(),
             )
             .unwrap();
-            let out = DemosaicRcd.lazy(&scaled, BayerPattern::GBRG)?.collect();
+            let out = DemosaicRcd.plan(&scaled, BayerPattern::GBRG)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f32.as_raw()) {
                 assert!(a.is_finite());
                 let expected = *b * scale;
@@ -822,7 +784,7 @@ mod tests {
         }
 
         let base_f64: MonoImage<f64> = seeded_mosaic(32, 32, -0.5, 2.5);
-        let base_out_f64 = DemosaicRcd.lazy(&base_f64, BayerPattern::GBRG)?.collect();
+        let base_out_f64 = DemosaicRcd.plan(&base_f64, BayerPattern::GBRG)?.render()?;
         for scale in [1.0e-6_f64, 1.0e6] {
             let scaled = MonoImage::from_raw(
                 32,
@@ -830,7 +792,7 @@ mod tests {
                 base_f64.as_raw().iter().map(|v| *v * scale).collect(),
             )
             .unwrap();
-            let out = DemosaicRcd.lazy(&scaled, BayerPattern::GBRG)?.collect();
+            let out = DemosaicRcd.plan(&scaled, BayerPattern::GBRG)?.render()?;
             for (a, b) in out.as_raw().iter().zip(base_out_f64.as_raw()) {
                 let expected = *b * scale;
                 let tol = 1.0e-10 * expected.abs().max(scale);
@@ -870,9 +832,9 @@ mod tests {
             (BayerPattern::BGGR, BayerPattern::GBRG, BayerPattern::GRBG),
             (BayerPattern::GBRG, BayerPattern::BGGR, BayerPattern::RGGB),
         ] {
-            let out = DemosaicRcd.lazy(&base, pattern)?.collect();
-            let out_h = DemosaicRcd.lazy(&h_flip, h_pat)?.collect();
-            let out_v = DemosaicRcd.lazy(&v_flip, v_pat)?.collect();
+            let out = DemosaicRcd.plan(&base, pattern)?.render()?;
+            let out_h = DemosaicRcd.plan(&h_flip, h_pat)?.render()?;
+            let out_v = DemosaicRcd.plan(&v_flip, v_pat)?.render()?;
             for y in 0..height {
                 for x in 0..width {
                     let a = out.get_pixel(x, y).0;
@@ -897,11 +859,11 @@ mod tests {
     #[test]
     fn tile_size_options_are_consistent_and_validated() -> mischief::Result<()> {
         let image: MonoImage<f32> = seeded_mosaic(140, 140, -0.25, 2.0);
-        let default_out = DemosaicRcd.lazy(&image, BayerPattern::RGGB)?.collect();
+        let default_out = DemosaicRcd.plan(&image, BayerPattern::RGGB)?.render()?;
         for tile_size in [32_usize, 64] {
             let out = DemosaicRcd
-                .lazy_with_options(&image, BayerPattern::RGGB, RcdOptions { tile_size })?
-                .collect();
+                .plan_with_options(&image, BayerPattern::RGGB, RcdOptions { tile_size })?
+                .render()?;
             assert_eq!(
                 out, default_out,
                 "tile_size={tile_size} differed from default"
@@ -909,7 +871,7 @@ mod tests {
         }
         for bad in [0_usize, 20, 21, 113] {
             assert!(matches!(
-                DemosaicRcd.lazy_with_options(
+                DemosaicRcd.plan_with_options(
                     &image,
                     BayerPattern::RGGB,
                     RcdOptions { tile_size: bad }
@@ -927,7 +889,7 @@ mod tests {
             .collect::<Vec<_>>();
         let image = MonoImage::from_raw(40, 40, samples).unwrap();
         for pattern in BayerPattern::ALL {
-            let output = DemosaicRcd.lazy(&image, pattern)?.collect();
+            let output = DemosaicRcd.plan(&image, pattern)?.render()?;
             for y in 0..image.height() {
                 for x in 0..image.width() {
                     let channel = color(pattern.channel_at(x, y));
@@ -943,33 +905,21 @@ mod tests {
     }
 
     #[test]
-    fn rows_can_be_filled_independently() -> mischief::Result<()> {
-        let samples = (0..40 * 40)
-            .map(|sample| sample as f32 / (40.0 * 40.0))
-            .collect::<Vec<_>>();
-        let image = MonoImage::from_raw(40, 40, samples).unwrap();
-        let lazy = DemosaicRcd.lazy(&image, BayerPattern::GRBG)?;
-        let whole = lazy.collect();
-
-        let mut rows = vec![0.0; 40 * 3 * 40];
-        lazy.fill_rows(0, &mut rows);
-        assert_eq!(whole.as_raw(), &rows);
-        Ok(())
-    }
-
-    #[test]
-    fn collect_with_consumes_the_cached_rgb_result() -> mischief::Result<()> {
+    fn render_with_applies_post_op_in_place() -> mischief::Result<()> {
         let image = MonoImage::from_raw(40, 40, vec![0.25_f32; 40 * 40]).unwrap();
-        let lazy = DemosaicRcd.lazy(&image, BayerPattern::GRBG)?;
+        let plan = DemosaicRcd.plan(&image, BayerPattern::GRBG)?;
 
-        let output = lazy.collect_with(|_, _| {});
+        let output = plan.render_with(|row| {
+            for sample in row {
+                *sample *= 2.0;
+            }
+        })?;
 
-        assert!(lazy.cached_image_is_absent());
         assert!(
             output
                 .as_raw()
                 .iter()
-                .all(|sample| (*sample - 0.25).abs() < 1.0e-5)
+                .all(|sample| (*sample - 0.5).abs() < 1.0e-5)
         );
         Ok(())
     }
@@ -977,8 +927,8 @@ mod tests {
     #[test]
     fn small_images_fall_back_to_ppg() -> mischief::Result<()> {
         let image = MonoImage::from_raw(8, 8, vec![0.5_f32; 64]).unwrap();
-        let rcd = DemosaicRcd.lazy(&image, BayerPattern::RGGB)?.collect();
-        let ppg = DemosaicPpg.lazy(&image, BayerPattern::RGGB)?.collect();
+        let rcd = DemosaicRcd.plan(&image, BayerPattern::RGGB)?.render()?;
+        let ppg = DemosaicPpg.plan(&image, BayerPattern::RGGB)?.render()?;
         assert_eq!(rcd, ppg);
         Ok(())
     }

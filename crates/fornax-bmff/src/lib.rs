@@ -1,5 +1,7 @@
 //! Bounded ISO Base Media File Format box parsing.
 
+#![deny(unsafe_code)]
+
 mod boxed;
 mod error;
 mod sample_table;

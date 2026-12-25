@@ -13,10 +13,10 @@ clap.workspace = true
 clap-style.workspace = true
 clap-verbosity-flag.workspace = true
 clerk = { workspace = true, features = ["tracing"] }
+fornax = { workspace = true, features = ["metadata-json", "raw", "tiff-io", "zstd"] }
 fornax-raw = { workspace = true, features = ["metadata-json", "zstd"] }
 image = { workspace = true, features = ["jpeg", "tiff"] }
 mischief.workspace = true
-num-traits.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
