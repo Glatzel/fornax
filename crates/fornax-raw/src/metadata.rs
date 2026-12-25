@@ -1,3 +1,6 @@
+use fornax_colour::{
+    ChromaticAdaptationTransform, Chromaticity, ColourNode, Illuminant, matrix_chromatic_adaptation,
+};
 use fornax_core::MonoImage;
 use image::math::Rect;
 use num_enum::{FromPrimitive, IntoPrimitive};
@@ -499,7 +502,7 @@ impl ColorCalibration {
             _ => 6500.0,
         };
         // Camera treated as sRGB primaries, already balanced by `neutral`.
-        let m = mat::mul(&SRGB_TO_XYZ_D50, &mat::diag(neutral.map(|v| 1.0 / v)));
+        let m = mat::mul(&srgb_to_xyz_d50(), &mat::diag(neutral.map(|v| 1.0 / v)));
         finish(neutral, cct, m)
     }
 
@@ -586,16 +589,17 @@ fn finish(neutral: Array3, cct: f64, cam_to_xyz_d50: Matrix3x3) -> ColorTransfor
 // Helpers
 // ---------------------------------------------------------------------------
 
-const D65_XY: [f64; 2] = [0.3127, 0.3290];
-const D50_XYZ: Array3 = [0.96422, 1.0, 0.82521];
+const D65_XY: [f64; 2] = [Illuminant::D65.xy().x, Illuminant::D65.xy().y];
+const D50_XYZ: Array3 = Illuminant::D50.xyz();
 
-/// Linear sRGB (D50-adapted) -> XYZ D50. Used only for the "camera is sRGB"
-/// fallback.
-const SRGB_TO_XYZ_D50: Matrix3x3 = [
-    [0.4360747, 0.3850649, 0.1430804],
-    [0.2225045, 0.7168786, 0.0606169],
-    [0.0139322, 0.0971045, 0.7141733],
-];
+/// Linear sRGB (D50-adapted) -> XYZ D50 via `fornax-colour`. Used only for the
+/// "camera is sRGB" fallback.
+fn srgb_to_xyz_d50() -> Matrix3x3 {
+    fornax_colour::plan(&ColourNode::linear_srgb(), &ColourNode::xyz_d50())
+        .expect("sRGB -> XYZ D50 path exists")
+        .fused_matrix()
+        .expect("sRGB -> XYZ D50 reduces to a 3x3 matrix")
+}
 
 /// Default CCT for a profile whose illuminant tag is missing.
 const fn default_cct(slot: usize, count: usize) -> f64 {
@@ -621,83 +625,35 @@ fn xy_to_xyz([x, y]: [f64; 2]) -> Array3 { [x / y, 1.0, (1.0 - x - y) / y] }
 
 /// McCamy's approximation (good to a few K for 2856-6500 K).
 pub fn xy_to_cct(x: f64, y: f64) -> f64 {
+    if let Ok(xy) = Chromaticity::new(x, y) {
+        return fornax_colour::xy_to_cct(xy);
+    }
     let n = (x - 0.3320) / (0.1858 - y);
     6823.3_f64.mul_add(n, 3525.0_f64.mul_add(n.powi(2), 449.0 * n.powi(3))) + 5520.33
 }
 
 /// Kim et al. Planckian locus approximation, 1667-25000 K.
 pub fn cct_to_xy(t: f64) -> [f64; 2] {
-    let t = t.clamp(1667.0, 25000.0);
-    let (t2, t3) = (t * t, t * t * t);
-    let x = if t <= 4000.0 {
-        -0.2661239e9 / t3 - 0.2343589e6 / t2 + 0.8776956e3 / t + 0.179910
-    } else {
-        -3.0258469e9 / t3 + 2.1070379e6 / t2 + 0.2226347e3 / t + 0.240390
-    };
-    let y = if t <= 2222.0 {
-        2.18555832_f64.mul_add(
-            x,
-            1.34811020_f64.mul_add(-x.powi(2), -1.1063814 * x.powi(3)),
-        ) - 0.20219683
-    } else if t <= 4000.0 {
-        2.09137015_f64.mul_add(
-            x,
-            1.37418593_f64.mul_add(-x.powi(2), -0.9549476 * x.powi(3)),
-        ) - 0.16748867
-    } else {
-        3.75112997_f64.mul_add(x, 5.87338670_f64.mul_add(-x.powi(2), 3.0817580 * x.powi(3)))
-            - 0.37001483
-    };
-    [x, y]
+    let xy = fornax_colour::cct_to_xy(t);
+    [xy.x, xy.y]
 }
 
 /// Bradford chromatic adaptation matrix from `src` white to `dst` white (XYZ).
 fn bradford(src: Array3, dst: Array3) -> Matrix3x3 {
-    const M_A: Matrix3x3 = [
-        [0.8951, 0.2664, -0.1614],
-        [-0.7502, 1.7135, 0.0367],
-        [0.0389, -0.0685, 1.0296],
-    ];
-    let Some(m_a_inv) = mat::inv(&M_A) else {
-        return mat::IDENTITY;
-    };
-    let s = mat::mul_vec(&M_A, &src);
-    let d = mat::mul_vec(&M_A, &dst);
-    if s.iter().any(|v| v.abs() < 1e-12) {
-        return mat::IDENTITY;
-    }
-    let ratio = [d[0] / s[0], d[1] / s[1], d[2] / s[2]];
-    mat::mul(&m_a_inv, &mat::mul(&mat::diag(ratio), &M_A))
+    matrix_chromatic_adaptation(src, dst, ChromaticAdaptationTransform::Bradford)
+        .unwrap_or(mat::IDENTITY)
 }
 
 mod mat {
     use super::{Array3, Matrix3x3};
 
-    pub const IDENTITY: Matrix3x3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    pub const IDENTITY: Matrix3x3 = fornax_colour::IDENTITY_MAT3;
 
-    pub fn mul(a: &Matrix3x3, b: &Matrix3x3) -> Matrix3x3 {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                for k in 0..3 {
-                    o[i][j] = a[i][k].mul_add(b[k][j], o[i][j]);
-                }
-            }
-        }
-        o
-    }
+    pub fn mul(a: &Matrix3x3, b: &Matrix3x3) -> Matrix3x3 { fornax_colour::mat3_mul(a, b) }
 
-    pub fn mul_vec(a: &Matrix3x3, v: &Array3) -> Array3 {
-        [
-            a[0][2].mul_add(v[2], a[0][1].mul_add(v[1], a[0][0] * v[0])),
-            a[1][2].mul_add(v[2], a[1][1].mul_add(v[1], a[1][0] * v[0])),
-            a[2][2].mul_add(v[2], a[2][1].mul_add(v[1], a[2][0] * v[0])),
-        ]
-    }
+    pub fn mul_vec(a: &Matrix3x3, v: &Array3) -> Array3 { fornax_colour::mat3_mul_vec3(a, *v) }
 
-    pub const fn diag(v: Array3) -> Matrix3x3 {
-        [[v[0], 0.0, 0.0], [0.0, v[1], 0.0], [0.0, 0.0, v[2]]]
-    }
+    pub const fn diag(v: Array3) -> Matrix3x3 { fornax_colour::mat3_diag(v) }
 
     pub fn scale(a: &Matrix3x3, s: f64) -> Matrix3x3 { a.map(|r| r.map(|v| v * s)) }
 
@@ -711,33 +667,7 @@ mod mat {
         o
     }
 
-    pub fn inv(m: &Matrix3x3) -> Option<Matrix3x3> {
-        let c00 = m[1][2].mul_add(-m[2][1], m[1][1] * m[2][2]);
-        let c01 = m[1][0].mul_add(-m[2][2], m[1][2] * m[2][0]);
-        let c02 = m[1][1].mul_add(-m[2][0], m[1][0] * m[2][1]);
-        let det = m[0][2].mul_add(c02, m[0][1].mul_add(c01, m[0][0] * c00));
-        if !det.is_finite() || det.abs() < 1e-12 {
-            return None;
-        }
-        let id = 1.0 / det;
-        Some([
-            [
-                c00 * id,
-                m[0][1].mul_add(-m[2][2], m[0][2] * m[2][1]) * id,
-                m[0][2].mul_add(-m[1][1], m[0][1] * m[1][2]) * id,
-            ],
-            [
-                c01 * id,
-                m[0][2].mul_add(-m[2][0], m[0][0] * m[2][2]) * id,
-                m[0][0].mul_add(-m[1][2], m[0][2] * m[1][0]) * id,
-            ],
-            [
-                c02 * id,
-                m[0][0].mul_add(-m[2][1], m[0][1] * m[2][0]) * id,
-                m[0][1].mul_add(-m[1][0], m[0][0] * m[1][1]) * id,
-            ],
-        ])
-    }
+    pub fn inv(m: &Matrix3x3) -> Option<Matrix3x3> { fornax_colour::mat3_inv(m).ok() }
 }
 
 #[cfg(test)]

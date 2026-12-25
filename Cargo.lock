@@ -912,6 +912,7 @@ dependencies = [
  "flashraw",
  "fornax-bmff",
  "fornax-codec",
+ "fornax-colour",
  "fornax-core",
  "fornax-devtool",
  "fornax-io",
