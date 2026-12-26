@@ -17,10 +17,42 @@ use std::sync::OnceLock;
 
 use crate::graph::ConversionGraph;
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for f32 {}
-    impl Sealed for f64 {}
+#[allow(
+    private_interfaces,
+    reason = "Sealed is pub(crate) while ColourFloat is pub; CompiledStage is crate-internal"
+)]
+pub(crate) mod sealed {
+    use crate::graph::CompiledStage;
+    use crate::math::Mat3;
+
+    pub trait Sealed: Sized {
+        fn apply_matrix_slice_simd(m: &Mat3<Self>, samples: &mut [Self]);
+        fn execute_stages_chunk_simd(stages: &[CompiledStage<Self>], chunk: &mut [Self]);
+    }
+
+    impl Sealed for f32 {
+        #[inline]
+        fn apply_matrix_slice_simd(m: &Mat3<Self>, samples: &mut [Self]) {
+            crate::simd::apply_matrix_slice_f32(m, samples);
+        }
+
+        #[inline]
+        fn execute_stages_chunk_simd(stages: &[CompiledStage<Self>], chunk: &mut [Self]) {
+            crate::simd::execute_stages_chunk_f32(stages, chunk);
+        }
+    }
+
+    impl Sealed for f64 {
+        #[inline]
+        fn apply_matrix_slice_simd(m: &Mat3<Self>, samples: &mut [Self]) {
+            crate::simd::apply_matrix_slice_f64(m, samples);
+        }
+
+        #[inline]
+        fn execute_stages_chunk_simd(stages: &[CompiledStage<Self>], chunk: &mut [Self]) {
+            crate::simd::execute_stages_chunk_f64(stages, chunk);
+        }
+    }
 }
 
 static DEFAULT_GRAPH_F32: OnceLock<ConversionGraph<f32>> = OnceLock::new();

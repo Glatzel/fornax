@@ -28,6 +28,7 @@ pub mod ops;
 pub mod prelude;
 #[cfg(feature = "raw")]
 pub mod presets;
+mod simd;
 pub mod transfer;
 
 pub use error::Error;

@@ -1,5 +1,6 @@
 //! Display transfer functions (OETF) and integer quantization helpers.
 
+use std::any::TypeId;
 use std::fmt;
 use std::str::FromStr;
 
@@ -78,9 +79,23 @@ impl TransferFunction {
     /// Encodes a slice of RGB samples in place.
     pub fn encode_slice<T>(self, samples: &mut [T])
     where
-        T: image::Primitive + Float + Send + Sync,
+        T: image::Primitive + Float + Send + Sync + 'static,
     {
         if matches!(self, Self::Linear) {
+            return;
+        }
+        if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T`
+            // is `f32`.
+            let f32s = unsafe {
+                std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast::<f32>(), samples.len())
+            };
+            match self {
+                Self::Linear => {}
+                Self::Srgb => crate::simd::encode_srgb_f32(f32s),
+                Self::Rec709 => crate::simd::encode_rec709_f32(f32s),
+                Self::Gamma(g) => crate::simd::encode_gamma_f32(f32s, g),
+            }
             return;
         }
         for sample in samples {
@@ -91,7 +106,7 @@ impl TransferFunction {
     /// Encodes an [`RgbImage`] in place in parallel.
     pub fn encode_image_in_place<T>(self, image: &mut RgbImage<T>)
     where
-        T: image::Primitive + Float + Send + Sync,
+        T: image::Primitive + Float + Send + Sync + 'static,
     {
         if matches!(self, Self::Linear) {
             return;
@@ -151,9 +166,23 @@ pub enum OutputDepth {
 #[inline]
 pub fn quantize_slice_u8<T>(src: &[T], dst: &mut [u8])
 where
-    T: image::Primitive + Float,
+    T: image::Primitive + Float + 'static,
 {
     assert_eq!(src.len(), dst.len(), "quantize slice lengths must match");
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is
+        // `f32`.
+        let f32s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), src.len()) };
+        crate::simd::quantize_f32_to_u8(f32s, dst);
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is
+        // `f64`.
+        let f64s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f64>(), src.len()) };
+        crate::simd::quantize_f64_to_u8(f64s, dst);
+        return;
+    }
     let scale: T = num!(255.0);
     for (d, s) in dst.iter_mut().zip(src.iter()) {
         let v = (s.clamp(T::zero(), T::one()) * scale).round();
@@ -166,9 +195,23 @@ where
 #[inline]
 pub fn quantize_slice_u16<T>(src: &[T], dst: &mut [u16])
 where
-    T: image::Primitive + Float,
+    T: image::Primitive + Float + 'static,
 {
     assert_eq!(src.len(), dst.len(), "quantize slice lengths must match");
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is
+        // `f32`.
+        let f32s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), src.len()) };
+        crate::simd::quantize_f32_to_u16(f32s, dst);
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is
+        // `f64`.
+        let f64s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f64>(), src.len()) };
+        crate::simd::quantize_f64_to_u16(f64s, dst);
+        return;
+    }
     let scale: T = num!(65535.0);
     for (d, s) in dst.iter_mut().zip(src.iter()) {
         let v = (s.clamp(T::zero(), T::one()) * scale).round();
@@ -180,7 +223,7 @@ where
 /// (`[0, 1]` clamped and rounded).
 pub fn quantize_u8<T>(image: &RgbImage<T>) -> RgbImage<u8>
 where
-    T: image::Primitive + Float + Send + Sync,
+    T: image::Primitive + Float + Send + Sync + 'static,
 {
     let (width, height) = image.dimensions();
     let src = image.as_raw();
@@ -196,7 +239,7 @@ where
 /// (`[0, 1]` clamped and rounded).
 pub fn quantize_u16<T>(image: &RgbImage<T>) -> RgbImage<u16>
 where
-    T: image::Primitive + Float + Send + Sync,
+    T: image::Primitive + Float + Send + Sync + 'static,
 {
     let (width, height) = image.dimensions();
     let src = image.as_raw();
