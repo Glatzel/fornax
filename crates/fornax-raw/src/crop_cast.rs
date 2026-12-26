@@ -19,7 +19,7 @@ use crate::{CroppedMosaic, NormalizedMosaic, RawFloat};
 #[doc(hidden)]
 pub fn crop_and_cast<S, T>(image: MonoImage<S>, area: Rect) -> Result<CroppedMosaic<T>, DecodeError>
 where
-    S: image::Primitive + Send + Sync,
+    S: image::Primitive + Send + Sync + 'static,
     T: RawFloat,
 {
     let (src_w, src_h) = image.dimensions();
@@ -39,14 +39,20 @@ where
         DecodeError::InvalidInput(format!("cropped mosaic allocation failed: {error}").into())
     })?;
 
+    let rows_per_band = band_rows(w, h, std::mem::size_of::<T>());
     samples
-        .par_chunks_exact_mut(w)
+        .par_chunks_mut(w * rows_per_band)
         .enumerate()
-        .for_each(|(row, out)| {
-            let start = (y + row) * stride + x;
-            let src = &source[start..start + w];
-            for (o, &v) in out.iter_mut().zip(src) {
-                *o = num!(v);
+        .for_each(|(band, out_band)| {
+            for (r, out_row) in out_band.chunks_exact_mut(w).enumerate() {
+                let row = band * rows_per_band + r;
+                let start = (y + row) * stride + x;
+                let src = &source[start..start + w];
+                if !crate::simd::cast_row(src, out_row) {
+                    for (o, &v) in out_row.iter_mut().zip(src) {
+                        *o = num!(v);
+                    }
+                }
             }
         });
 
@@ -72,7 +78,7 @@ pub fn crop_and_normalize<S, T>(
     levels: &Levels,
 ) -> Result<NormalizedMosaic<T>, PreprocessError>
 where
-    S: image::Primitive + Send + Sync,
+    S: image::Primitive + Send + Sync + 'static,
     T: RawFloat,
 {
     let (src_w, src_h) = image.dimensions();
