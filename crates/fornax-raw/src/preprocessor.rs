@@ -51,6 +51,10 @@ where
 }
 
 pub(crate) enum PreparedLevels<T> {
+    Periodic2 {
+        rows: Vec<([T; 2], [T; 2])>,
+        ph: usize,
+    },
     Periodic {
         tables: Vec<(Vec<T>, Vec<T>)>,
         ph: usize,
@@ -67,8 +71,46 @@ impl<T: RawFloat> PreparedLevels<T> {
     #[inline]
     pub(crate) fn normalize_row_in_place(&self, y: usize, row: &mut [T]) {
         match self {
+            Self::Periodic2 { rows, ph } => {
+                let (b, inv) = rows[y % *ph];
+                if let Some(row_f32) = crate::simd::try_cast_slice_mut::<T, f32>(row) {
+                    let b_f32 = crate::simd::try_cast_slice::<T, f32>(&b).unwrap();
+                    let k_f32 = crate::simd::try_cast_slice::<T, f32>(&inv).unwrap();
+                    crate::simd::normalize_row_periodic2_f32(
+                        row_f32,
+                        [b_f32[0], b_f32[1]],
+                        [k_f32[0], k_f32[1]],
+                    );
+                    return;
+                }
+                if let Some(row_f64) = crate::simd::try_cast_slice_mut::<T, f64>(row) {
+                    let b_f64 = crate::simd::try_cast_slice::<T, f64>(&b).unwrap();
+                    let k_f64 = crate::simd::try_cast_slice::<T, f64>(&inv).unwrap();
+                    crate::simd::normalize_row_periodic2_f64(
+                        row_f64,
+                        [b_f64[0], b_f64[1]],
+                        [k_f64[0], k_f64[1]],
+                    );
+                    return;
+                }
+                for (i, p) in row.iter_mut().enumerate() {
+                    *p = (*p - b[i & 1]) * inv[i & 1];
+                }
+            }
             Self::Periodic { tables, ph } => {
                 let (blk, inv) = &tables[y % *ph];
+                if let Some(row_f32) = crate::simd::try_cast_slice_mut::<T, f32>(row) {
+                    let blk_f32 = crate::simd::try_cast_slice::<T, f32>(blk).unwrap();
+                    let inv_f32 = crate::simd::try_cast_slice::<T, f32>(inv).unwrap();
+                    crate::simd::normalize_row_tables_f32(row_f32, blk_f32, inv_f32);
+                    return;
+                }
+                if let Some(row_f64) = crate::simd::try_cast_slice_mut::<T, f64>(row) {
+                    let blk_f64 = crate::simd::try_cast_slice::<T, f64>(blk).unwrap();
+                    let inv_f64 = crate::simd::try_cast_slice::<T, f64>(inv).unwrap();
+                    crate::simd::normalize_row_tables_f64(row_f64, blk_f64, inv_f64);
+                    return;
+                }
                 for ((p, &b), &k) in row.iter_mut().zip(blk).zip(inv) {
                     *p = (*p - b) * k;
                 }
@@ -79,10 +121,29 @@ impl<T: RawFloat> PreparedLevels<T> {
                 white,
                 ph,
             } => {
-                let zero = T::zero();
+                let base_row = &base[y % *ph];
                 let dv_y = dv[y];
                 let white = *white;
-                for (p, &b0) in row.iter_mut().zip(&base[y % *ph]) {
+                if let Some(row_f32) = crate::simd::try_cast_slice_mut::<T, f32>(row) {
+                    let base_f32 = crate::simd::try_cast_slice::<T, f32>(base_row).unwrap();
+                    let dv_f32 = crate::simd::try_cast_slice::<T, f32>(std::slice::from_ref(&dv_y))
+                        .unwrap()[0];
+                    let w_f32 = crate::simd::try_cast_slice::<T, f32>(std::slice::from_ref(&white))
+                        .unwrap()[0];
+                    crate::simd::normalize_row_per_row_f32(row_f32, base_f32, dv_f32, w_f32);
+                    return;
+                }
+                if let Some(row_f64) = crate::simd::try_cast_slice_mut::<T, f64>(row) {
+                    let base_f64 = crate::simd::try_cast_slice::<T, f64>(base_row).unwrap();
+                    let dv_f64 = crate::simd::try_cast_slice::<T, f64>(std::slice::from_ref(&dv_y))
+                        .unwrap()[0];
+                    let w_f64 = crate::simd::try_cast_slice::<T, f64>(std::slice::from_ref(&white))
+                        .unwrap()[0];
+                    crate::simd::normalize_row_per_row_f64(row_f64, base_f64, dv_f64, w_f64);
+                    return;
+                }
+                let zero = T::zero();
+                for (p, &b0) in row.iter_mut().zip(base_row) {
                     let b = b0 + dv_y;
                     let range = white - b;
                     let v = (*p - b) / range;
@@ -93,15 +154,28 @@ impl<T: RawFloat> PreparedLevels<T> {
     }
 
     #[inline]
-    pub(crate) fn cast_and_normalize_row<S: image::Primitive>(
+    pub(crate) fn cast_and_normalize_row<S: image::Primitive + 'static>(
         &self,
         y: usize,
         src: &[S],
         dst: &mut [T],
     ) {
         match self {
+            Self::Periodic2 { rows, ph } => {
+                let (b, inv) = rows[y % *ph];
+                if crate::simd::cast_and_normalize_periodic2(src, dst, b, inv) {
+                    return;
+                }
+                for (i, (o, &s)) in dst.iter_mut().zip(src).enumerate() {
+                    let p: T = num!(s);
+                    *o = (p - b[i & 1]) * inv[i & 1];
+                }
+            }
             Self::Periodic { tables, ph } => {
                 let (blk, inv) = &tables[y % *ph];
+                if crate::simd::cast_and_normalize_tables(src, dst, blk, inv) {
+                    return;
+                }
                 for ((o, &s), (&b, &k)) in dst.iter_mut().zip(src).zip(blk.iter().zip(inv)) {
                     let p: T = num!(s);
                     *o = (p - b) * k;
@@ -113,10 +187,14 @@ impl<T: RawFloat> PreparedLevels<T> {
                 white,
                 ph,
             } => {
-                let zero = T::zero();
+                let base_row = &base[y % *ph];
                 let dv_y = dv[y];
                 let white = *white;
-                for ((o, &s), &b0) in dst.iter_mut().zip(src).zip(&base[y % *ph]) {
+                if crate::simd::cast_and_normalize_per_row(src, dst, base_row, dv_y, white) {
+                    return;
+                }
+                let zero = T::zero();
+                for ((o, &s), &b0) in dst.iter_mut().zip(src).zip(base_row) {
                     let p: T = num!(s);
                     let b = b0 + dv_y;
                     let range = white - b;
@@ -134,6 +212,29 @@ pub(crate) fn prepare_levels<T: RawFloat>(w: usize, levels: &Levels) -> Prepared
     let pattern: Vec<T> = levels.black.as_raw().iter().map(|v| num!(*v)).collect();
     let white: T = num!(levels.white);
     let zero = T::zero();
+
+    if levels.black_delta_h.is_empty() && levels.black_delta_v.is_empty() && (pw == 1 || pw == 2) {
+        let rows = (0..ph)
+            .map(|py| {
+                let b0 = pattern[py * pw];
+                let b1 = if pw == 2 { pattern[py * pw + 1] } else { b0 };
+                let r0 = white - b0;
+                let r1 = white - b1;
+                let (blk0, inv0) = if r0 > zero {
+                    (b0, T::one() / r0)
+                } else {
+                    (zero, zero)
+                };
+                let (blk1, inv1) = if r1 > zero {
+                    (b1, T::one() / r1)
+                } else {
+                    (zero, zero)
+                };
+                ([blk0, blk1], [inv0, inv1])
+            })
+            .collect();
+        return PreparedLevels::Periodic2 { rows, ph };
+    }
 
     let delta_h: Option<Vec<T>> = (!levels.black_delta_h.is_empty())
         .then(|| levels.black_delta_h.iter().map(|v| num!(*v)).collect());

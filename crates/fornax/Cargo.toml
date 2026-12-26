@@ -13,6 +13,7 @@ tiff-io = ["dep:fornax-tiff", "fornax-tiff/image-io"]
 zstd = ["fornax-raw?/zstd", "fornax-tiff?/zstd"]
 
 [dependencies]
+fearless_simd.workspace = true
 fornax-bmff.workspace = true
 fornax-codec.workspace = true
 fornax-colour = { workspace = true, optional = true }

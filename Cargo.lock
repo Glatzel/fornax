@@ -708,6 +708,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -804,6 +810,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "fornax"
 version = "0.0.17"
 dependencies = [
+ "fearless_simd",
  "fornax-bmff",
  "fornax-codec",
  "fornax-colour",
@@ -834,6 +841,7 @@ name = "fornax-codec"
 version = "0.0.17"
 dependencies = [
  "bytemuck",
+ "fearless_simd",
  "flate2",
  "fornax-core",
  "fornax-io",
@@ -852,6 +860,7 @@ dependencies = [
 name = "fornax-colour"
 version = "0.0.17"
 dependencies = [
+ "fearless_simd",
  "fornax-core",
  "image 0.25.9",
  "mischief",
@@ -907,6 +916,7 @@ dependencies = [
  "clerk",
  "codspeed-criterion-compat",
  "csv",
+ "fearless_simd",
  "flashraw",
  "fornax-bmff",
  "fornax-codec",

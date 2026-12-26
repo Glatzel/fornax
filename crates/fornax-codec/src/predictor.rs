@@ -116,8 +116,15 @@ pub fn reverse_floating_row(
         return Err(invalid("predicted payload is truncated"));
     }
     output[..row_bytes].copy_from_slice(&inflated[..row_bytes]);
-    for index in byte_stride..row_bytes {
-        output[index] = output[index].wrapping_add(output[index - byte_stride]);
+    let row = &mut output[..row_bytes];
+    if !crate::simd::undiff_u8_strided(row, byte_stride) {
+        if byte_stride == 1 {
+            crate::simd::undiff_u8(row);
+        } else {
+            for index in byte_stride..row_bytes {
+                row[index] = row[index].wrapping_add(row[index - byte_stride]);
+            }
+        }
     }
     Ok(())
 }
@@ -176,26 +183,33 @@ pub fn reverse(
                 return Ok(());
             }
             let little = byte_order == ByteOrder::Little;
-            // One scratch buffer for the whole payload instead of one per row.
             let mut scratch = vec![0_u8; row_bytes];
             for row in payload[..needed].chunks_exact_mut(row_bytes) {
-                // Undo the byte-wise delta (inherently serial).
-                for index in byte_stride..row_bytes {
-                    row[index] = row[index].wrapping_add(row[index - byte_stride]);
+                if byte_stride == 1 {
+                    crate::simd::undiff_u8(row);
+                } else if !crate::simd::undiff_u8_strided(row, byte_stride) {
+                    for index in byte_stride..row_bytes {
+                        row[index] = row[index].wrapping_add(row[index - byte_stride]);
+                    }
                 }
-                // Un-shuffle byte planes into interleaved samples. The outer
-                // loop walks planes so reads are sequential; the endian swap is
-                // folded into `dst`.
                 scratch.copy_from_slice(row);
-                for byte in 0..bytes_per_sample {
-                    let dst = if little {
-                        bytes_per_sample - 1 - byte
-                    } else {
-                        byte
-                    };
-                    let plane = &scratch[byte * width..][..width];
-                    for (sample, &value) in row.chunks_exact_mut(bytes_per_sample).zip(plane) {
-                        sample[dst] = value;
+                match bytes_per_sample {
+                    2 => crate::simd::unshuffle_bytes_2(&scratch, row, width, little),
+                    4 => crate::simd::unshuffle_bytes_4(&scratch, row, width, little),
+                    _ => {
+                        for byte in 0..bytes_per_sample {
+                            let dst = if little {
+                                bytes_per_sample - 1 - byte
+                            } else {
+                                byte
+                            };
+                            let plane = &scratch[byte * width..][..width];
+                            for (sample, &value) in
+                                row.chunks_exact_mut(bytes_per_sample).zip(plane)
+                            {
+                                sample[dst] = value;
+                            }
+                        }
                     }
                 }
             }
@@ -256,29 +270,32 @@ pub fn apply(
             let head = byte_stride.min(row_bytes);
             let mut scratch = vec![0_u8; row_bytes];
             for row in payload.chunks_exact_mut(row_bytes) {
-                // Shuffle interleaved samples into byte planes (endian swap
-                // folded in).
-                for byte in 0..bytes_per_sample {
-                    let src = if little {
-                        bytes_per_sample - 1 - byte
-                    } else {
-                        byte
-                    };
-                    let plane = &mut scratch[byte * width..][..width];
-                    for (out, sample) in plane.iter_mut().zip(row.chunks_exact(bytes_per_sample)) {
-                        *out = sample[src];
+                match bytes_per_sample {
+                    2 => crate::simd::shuffle_bytes_2(row, &mut scratch, width, little),
+                    4 => crate::simd::shuffle_bytes_4(row, &mut scratch, width, little),
+                    _ => {
+                        for byte in 0..bytes_per_sample {
+                            let src = if little {
+                                bytes_per_sample - 1 - byte
+                            } else {
+                                byte
+                            };
+                            let plane = &mut scratch[byte * width..][..width];
+                            for (out, sample) in
+                                plane.iter_mut().zip(row.chunks_exact(bytes_per_sample))
+                            {
+                                *out = sample[src];
+                            }
+                        }
                     }
                 }
-                // Byte-wise delta as a pure element-wise subtract from
-                // read-only scratch, so there is no loop-carried dependency.
                 row[..head].copy_from_slice(&scratch[..head]);
                 if row_bytes > byte_stride {
-                    for (out, (&current, &previous)) in row[byte_stride..]
-                        .iter_mut()
-                        .zip(scratch[byte_stride..].iter().zip(scratch.iter()))
-                    {
-                        *out = current.wrapping_sub(previous);
-                    }
+                    crate::simd::sub_bytes_slice(
+                        &scratch[byte_stride..],
+                        &scratch,
+                        &mut row[byte_stride..],
+                    );
                 }
             }
         }
@@ -296,97 +313,30 @@ fn integer_rows<const ADD: bool>(
     bytes_per_sample: usize,
     byte_order: ByteOrder,
 ) {
-    macro_rules! run {
-        ($zero:expr, $from:expr, $to:expr, $add:expr, $sub:expr) => {
-            for row in payload.chunks_exact_mut(row_bytes) {
-                if ADD {
-                    undiff_row(row, $zero, $from, $to, $add);
-                } else {
-                    diff_row(row, $zero, $from, $to, $sub);
-                }
+    let swap_bytes = (byte_order == ByteOrder::Big) != cfg!(target_endian = "big");
+    match bytes_per_sample {
+        1 => {
+            if ADD {
+                crate::simd::undiff_u8_rows(payload, row_bytes);
+            } else {
+                crate::simd::diff_u8_rows(payload, row_bytes);
             }
-        };
-    }
-
-    match (bytes_per_sample, byte_order) {
-        (1, _) => run!(
-            0_u8,
-            u8::from_le_bytes,
-            u8::to_le_bytes,
-            u8::wrapping_add,
-            u8::wrapping_sub
-        ),
-        (2, ByteOrder::Little) => run!(
-            0_u16,
-            u16::from_le_bytes,
-            u16::to_le_bytes,
-            u16::wrapping_add,
-            u16::wrapping_sub
-        ),
-        (2, ByteOrder::Big) => run!(
-            0_u16,
-            u16::from_be_bytes,
-            u16::to_be_bytes,
-            u16::wrapping_add,
-            u16::wrapping_sub
-        ),
-        (4, ByteOrder::Little) => run!(
-            0_u32,
-            u32::from_le_bytes,
-            u32::to_le_bytes,
-            u32::wrapping_add,
-            u32::wrapping_sub
-        ),
-        (4, ByteOrder::Big) => run!(
-            0_u32,
-            u32::from_be_bytes,
-            u32::to_be_bytes,
-            u32::wrapping_add,
-            u32::wrapping_sub
-        ),
+        }
+        2 => {
+            if ADD {
+                crate::simd::undiff_u16_rows(payload, row_bytes, swap_bytes);
+            } else {
+                crate::simd::diff_u16_rows(payload, row_bytes, swap_bytes);
+            }
+        }
+        4 => {
+            if ADD {
+                crate::simd::undiff_u32_rows(payload, row_bytes, swap_bytes);
+            } else {
+                crate::simd::diff_u32_rows(payload, row_bytes, swap_bytes);
+            }
+        }
         _ => unreachable!("the sample width is validated by the caller"),
-    }
-}
-
-/// Running prefix sum over one row (decode). The first sample has a virtual
-/// predecessor of 0.
-#[inline(always)]
-fn undiff_row<T, const N: usize>(
-    row: &mut [u8],
-    zero: T,
-    from: impl Fn([u8; N]) -> T,
-    to: impl Fn(T) -> [u8; N],
-    add: impl Fn(T, T) -> T,
-) where
-    T: Copy,
-{
-    let mut acc = zero;
-    for chunk in row.as_chunks_mut::<N>().0 {
-        let mut bytes = [0_u8; N];
-        bytes.copy_from_slice(chunk);
-
-        acc = add(acc, from(bytes));
-        chunk.copy_from_slice(&to(acc));
-    }
-}
-
-/// Forward difference over one row (encode), carrying the previous original
-/// value in a local.
-#[inline(always)]
-fn diff_row<T, const N: usize>(
-    row: &mut [u8],
-    zero: T,
-    from: impl Fn([u8; N]) -> T,
-    to: impl Fn(T) -> [u8; N],
-    sub: impl Fn(T, T) -> T,
-) where
-    T: Copy,
-{
-    let mut previous = zero;
-    for chunk in row.as_chunks_mut::<N>().0 {
-        let current = from(*chunk);
-        chunk.copy_from_slice(&to(sub(current, previous)));
-        previous = current;
     }
 }
 
@@ -400,6 +350,39 @@ fn integer_rows_strided<const ADD: bool>(
     if stride == 1 {
         integer_rows::<ADD>(payload, row_bytes, bytes_per_sample, byte_order);
         return;
+    }
+
+    let swap_bytes = (byte_order == ByteOrder::Big) != cfg!(target_endian = "big");
+    if bytes_per_sample == 1 {
+        if ADD {
+            for row in payload.chunks_exact_mut(row_bytes) {
+                if !crate::simd::undiff_u8_strided(row, stride) {
+                    for index in stride..row_bytes {
+                        row[index] = row[index].wrapping_add(row[index - stride]);
+                    }
+                }
+            }
+        } else {
+            for row in payload.chunks_exact_mut(row_bytes) {
+                crate::simd::diff_u8_strided(row, stride);
+            }
+        }
+        return;
+    }
+    if bytes_per_sample == 2 {
+        if !ADD {
+            for row in payload.chunks_exact_mut(row_bytes) {
+                crate::simd::diff_u16_strided(row, stride, swap_bytes);
+            }
+            return;
+        }
+        if !swap_bytes && matches!(stride, 2..=4) {
+            for row in payload.chunks_exact_mut(row_bytes) {
+                let handled = crate::simd::undiff_u16_strided(row, stride, swap_bytes);
+                debug_assert!(handled);
+            }
+            return;
+        }
     }
 
     macro_rules! run {

@@ -110,7 +110,7 @@ impl EncodeOetf {
 
 impl<T> IRowOp<T> for EncodeOetf
 where
-    T: image::Primitive + num_traits::Float + Send + Sync,
+    T: image::Primitive + num_traits::Float + Send + Sync + 'static,
 {
     #[inline]
     fn apply_row(&self, row: &mut [T]) { self.transfer.encode_slice(row); }
@@ -118,7 +118,7 @@ where
 
 impl<T, M> IOperator<Frame<RgbImage<T>, M>> for EncodeOetf
 where
-    T: image::Primitive + num_traits::Float + Send + Sync,
+    T: image::Primitive + num_traits::Float + Send + Sync + 'static,
 {
     type Output = Frame<RgbImage<T>, M>;
     type Error = Error;
@@ -215,7 +215,7 @@ impl Quantize<u16> {
 
 impl<T, M> IOperator<Frame<RgbImage<T>, M>> for Quantize<u8>
 where
-    T: image::Primitive + num_traits::Float + Send + Sync,
+    T: image::Primitive + num_traits::Float + Send + Sync + 'static,
 {
     type Output = Frame<RgbImage<u8>, M>;
     type Error = Error;
@@ -228,7 +228,7 @@ where
 
 impl<T, M> IOperator<Frame<RgbImage<T>, M>> for Quantize<u16>
 where
-    T: image::Primitive + num_traits::Float + Send + Sync,
+    T: image::Primitive + num_traits::Float + Send + Sync + 'static,
 {
     type Output = Frame<RgbImage<u16>, M>;
     type Error = Error;
