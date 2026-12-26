@@ -916,6 +916,7 @@ dependencies = [
  "clerk",
  "codspeed-criterion-compat",
  "csv",
+ "fearless_simd",
  "flashraw",
  "fornax-bmff",
  "fornax-codec",
