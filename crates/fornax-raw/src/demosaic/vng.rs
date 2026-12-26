@@ -11,8 +11,9 @@
 //! See the [VNG and VNG4 reference notes](https://github.com/Glatzel/fornax/blob/main/docs/reference/demosaic/vng.md).
 
 use generic_num::num;
+use rayon::prelude::*;
 
-use super::protocol::{IDemosaicPlan, render_row_streaming, render_row_streaming_mapped};
+use super::protocol::{IDemosaicPlan, validate_rgb_dst_len};
 use crate::error::DemosaicError;
 use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
 
@@ -162,6 +163,38 @@ pub struct VngPlan<'a, T> {
     phases: [PhaseCode; 4],
 }
 
+struct VngScratch<T> {
+    strip: Vec<[T; 4]>,
+    rx: Vec<usize>,
+}
+
+impl<T: RawFloat> VngScratch<T> {
+    fn new(width: usize, rows_per_task: usize) -> Self {
+        let pw = width + 4;
+        let ph = rows_per_task + 4;
+        Self {
+            strip: vec![[T::zero(); 4]; ph * pw],
+            rx: Vec::with_capacity(pw + 2),
+        }
+    }
+
+    fn prepare_rx(&mut self, width: usize) {
+        let target = width + 6;
+        if self.rx.len() != target {
+            self.rx.clear();
+            self.rx
+                .extend((0..target).map(|i| reflect_index(i as isize - 3, width)));
+        }
+    }
+
+    fn ensure_strip(&mut self, ph: usize, pw: usize, zero: T) {
+        let needed = ph * pw;
+        if self.strip.len() < needed {
+            self.strip.resize(needed, [zero; 4]);
+        }
+    }
+}
+
 impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for VngPlan<'_, T> {
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
@@ -170,13 +203,28 @@ impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for VngPlan<'_, T> {
         dst: &mut [T],
         post: impl Fn(&mut [T]) + Sync,
     ) -> Result<(), DemosaicError> {
-        render_row_streaming(
-            self.width,
-            self.height,
-            dst,
-            |y0, out| self.fill_rows(y0, out),
-            post,
-        )
+        validate_rgb_dst_len(self.width, self.height, dst.len())?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let threads = rayon::current_num_threads();
+        let rows_per_task = (self.height as usize / (threads * 4)).clamp(8, 128);
+        let width = self.width as usize;
+        let row_stride = width * 3;
+
+        dst.par_chunks_mut(row_stride * rows_per_task)
+            .enumerate()
+            .for_each_init(
+                || VngScratch::new(width, rows_per_task),
+                |scratch, (i, chunk)| {
+                    let y0 = i * rows_per_task;
+                    self.fill_rows_with_scratch(y0, chunk, scratch);
+                    for row in chunk.chunks_exact_mut(row_stride) {
+                        post(row);
+                    }
+                },
+            );
+        Ok(())
     }
 
     fn render_into_mapped<Out: Send>(
@@ -184,18 +232,54 @@ impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for VngPlan<'_, T> {
         dst: &mut [Out],
         write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
     ) -> Result<(), DemosaicError> {
-        render_row_streaming_mapped(
-            self.width,
-            self.height,
-            dst,
-            |y0, out| self.fill_rows(y0, out),
-            write_segment,
-        )
+        validate_rgb_dst_len(self.width, self.height, dst.len())?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let threads = rayon::current_num_threads();
+        let rows_per_task = (self.height as usize / (threads * 4)).clamp(8, 128);
+        let width = self.width as usize;
+        let row_stride = width * 3;
+
+        dst.par_chunks_mut(row_stride * rows_per_task)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        VngScratch::new(width, rows_per_task),
+                        vec![T::zero(); row_stride * rows_per_task],
+                    )
+                },
+                |(scratch, row_buf), (i, dst_chunk)| {
+                    let y0 = i * rows_per_task;
+                    let buf = &mut row_buf[..dst_chunk.len()];
+                    self.fill_rows_with_scratch(y0, buf, scratch);
+                    for (src_row, dst_row) in buf
+                        .chunks_exact_mut(row_stride)
+                        .zip(dst_chunk.chunks_exact_mut(row_stride))
+                    {
+                        write_segment(src_row, dst_row);
+                    }
+                },
+            );
+        Ok(())
     }
 }
 
 impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
+    #[cfg(test)]
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
+        let width = self.width as usize;
+        let row_stride = width * 3;
+        let chunk_rows = out.len() / row_stride;
+        if chunk_rows == 0 {
+            return;
+        }
+        let mut scratch = VngScratch::new(width, chunk_rows);
+        self.fill_rows_with_scratch(y0, out, &mut scratch);
+    }
+
+    fn fill_rows_with_scratch(&self, y0: usize, out: &mut [T], scratch: &mut VngScratch<T>) {
         let width = self.width as usize;
         let height = self.height as usize;
         let row_stride = width * 3;
@@ -205,9 +289,9 @@ impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
         }
 
         if self.split_green {
-            self.fill_rows_typed::<4>(y0, chunk_rows, width, height, out);
+            self.fill_rows_typed::<4>(y0, chunk_rows, width, height, out, scratch);
         } else {
-            self.fill_rows_typed::<3>(y0, chunk_rows, width, height, out);
+            self.fill_rows_typed::<3>(y0, chunk_rows, width, height, out, scratch);
         }
     }
 
@@ -218,15 +302,16 @@ impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
         width: usize,
         height: usize,
         out: &mut [T],
+        scratch: &mut VngScratch<T>,
     ) {
         let split_green = CHANNELS == 4;
         let pw = width + 4;
         let ph = chunk_rows + 4;
-        let mut strip = vec![[T::zero(); 4]; ph * pw];
+        scratch.ensure_strip(ph, pw, T::zero());
+        scratch.prepare_rx(width);
+        let strip = &mut scratch.strip[..ph * pw];
+        let rx = &scratch.rx;
 
-        let rx = (0..pw + 2)
-            .map(|i| reflect_index(i as isize - 3, width))
-            .collect::<Vec<_>>();
         let half = num!(0.5);
         let quarter = num!(0.25);
 
@@ -237,51 +322,101 @@ impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
             let ry_p1 = reflect_index(gy + 1, height) * width;
             let row_base = sy * pw;
 
-            for sx in 0..pw {
+            // Hoist 2-column Bayer phases for this row.
+            let c0_even = color_at(self.pattern, 0, gy as i32, split_green);
+            let c0_odd = color_at(self.pattern, 1, gy as i32, split_green);
+            let c1_even = color_at(self.pattern, 0, gy as i32 + 1, split_green);
+            let c1_odd = color_at(self.pattern, 1, gy as i32 + 1, split_green);
+            let row_colors = [
+                (c0_even, c0_odd, c1_even, c1_odd),
+                (c0_odd, c0_even, c1_odd, c1_even),
+            ];
+
+            let left_end = 3.min(pw);
+            for sx in 0..left_end {
                 let gx = sx as isize - 2;
                 let rx_m1 = rx[sx];
                 let rx_0 = rx[sx + 1];
                 let rx_p1 = rx[sx + 2];
+                let (c0, ch, cv, cd) = row_colors[(gx & 1) as usize];
                 let px = &mut strip[row_base + sx];
+                fill_bilinear_px::<T, CHANNELS>(
+                    self.raw, ry_m1, ry_0, ry_p1, rx_m1, rx_0, rx_p1, c0, ch, cv, cd, half,
+                    quarter, px,
+                );
+            }
 
-                if split_green {
-                    let c0 = color_at(self.pattern, gx as i32, gy as i32, true);
-                    let ch = color_at(self.pattern, gx as i32 + 1, gy as i32, true);
-                    let cv = color_at(self.pattern, gx as i32, gy as i32 + 1, true);
-                    let cd = color_at(self.pattern, gx as i32 + 1, gy as i32 + 1, true);
-
-                    px[c0] = self.raw[ry_0 + rx_0];
-                    px[ch] = (self.raw[ry_0 + rx_m1] + self.raw[ry_0 + rx_p1]) * half;
-                    px[cv] = (self.raw[ry_m1 + rx_0] + self.raw[ry_p1 + rx_0]) * half;
-                    px[cd] = (self.raw[ry_m1 + rx_m1]
-                        + self.raw[ry_m1 + rx_p1]
-                        + self.raw[ry_p1 + rx_m1]
-                        + self.raw[ry_p1 + rx_p1])
-                        * quarter;
-                } else {
-                    let c0 = color_at(self.pattern, gx as i32, gy as i32, false);
-                    if c0 == 1 {
-                        let ch = color_at(self.pattern, gx as i32 + 1, gy as i32, false);
-                        let cv = 2 - ch;
-                        px[1] = self.raw[ry_0 + rx_0];
-                        px[ch] = (self.raw[ry_0 + rx_m1] + self.raw[ry_0 + rx_p1]) * half;
-                        px[cv] = (self.raw[ry_m1 + rx_0] + self.raw[ry_p1 + rx_0]) * half;
-                    } else {
-                        let opp = 2 - c0;
-                        px[c0] = self.raw[ry_0 + rx_0];
-                        px[1] = (self.raw[ry_m1 + rx_0]
-                            + self.raw[ry_p1 + rx_0]
-                            + self.raw[ry_0 + rx_m1]
-                            + self.raw[ry_0 + rx_p1])
-                            * quarter;
-                        px[opp] = (self.raw[ry_m1 + rx_m1]
-                            + self.raw[ry_m1 + rx_p1]
-                            + self.raw[ry_p1 + rx_m1]
-                            + self.raw[ry_p1 + rx_p1])
-                            * quarter;
-                    }
+            // Interior columns (3..pw - 3): `rx[sx] == sx - 3`, `rx[sx+1] == sx
+            // - 2`, `rx[sx+2] == sx - 1`.
+            let int_end = pw.saturating_sub(3);
+            if int_end > 3 {
+                for sx in 3..int_end {
+                    let x = sx - 2;
+                    let (c0, ch, cv, cd) = row_colors[x & 1];
+                    let px = &mut strip[row_base + sx];
+                    fill_bilinear_px::<T, CHANNELS>(
+                        self.raw,
+                        ry_m1,
+                        ry_0,
+                        ry_p1,
+                        x - 1,
+                        x,
+                        x + 1,
+                        c0,
+                        ch,
+                        cv,
+                        cd,
+                        half,
+                        quarter,
+                        px,
+                    );
                 }
             }
+
+            let right_start = int_end.max(left_end);
+            for sx in right_start..pw {
+                let gx = sx as isize - 2;
+                let rx_m1 = rx[sx];
+                let rx_0 = rx[sx + 1];
+                let rx_p1 = rx[sx + 2];
+                let (c0, ch, cv, cd) = row_colors[(gx & 1) as usize];
+                let px = &mut strip[row_base + sx];
+                fill_bilinear_px::<T, CHANNELS>(
+                    self.raw, ry_m1, ry_0, ry_p1, rx_m1, rx_0, rx_p1, c0, ch, cv, cd, half,
+                    quarter, px,
+                );
+            }
+        }
+
+        if let (Some(strip_f32), Some(out_f32)) = (
+            crate::simd::try_cast_slice::<[T; 4], [f32; 4]>(strip),
+            crate::simd::try_cast_slice_mut::<T, f32>(out),
+        ) {
+            vng_simd::process_rows_f32::<CHANNELS>(
+                strip_f32,
+                &self.phases,
+                self.pattern,
+                y0,
+                width,
+                pw,
+                out_f32,
+            );
+            return;
+        }
+        if let (Some(strip_f64), Some(out_f64)) = (
+            crate::simd::try_cast_slice::<[T; 4], [f64; 4]>(strip),
+            crate::simd::try_cast_slice_mut::<T, f64>(out),
+        ) {
+            vng_simd::process_rows_f64::<CHANNELS>(
+                strip_f64,
+                &self.phases,
+                self.pattern,
+                y0,
+                width,
+                pw,
+                out_f64,
+            );
+            return;
         }
 
         let row_stride = width * 3;
@@ -380,6 +515,390 @@ impl<T: RawFloat + Send + Sync> VngPlan<'_, T> {
                 pixel[2] = out_c[2];
             }
         }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fill_bilinear_px<T: RawFloat, const CHANNELS: usize>(
+    raw: &[T],
+    ry_m1: usize,
+    ry_0: usize,
+    ry_p1: usize,
+    rx_m1: usize,
+    rx_0: usize,
+    rx_p1: usize,
+    c0: usize,
+    ch: usize,
+    cv: usize,
+    cd: usize,
+    half: T,
+    quarter: T,
+    px: &mut [T; 4],
+) {
+    if CHANNELS == 4 {
+        px[c0] = raw[ry_0 + rx_0];
+        px[ch] = (raw[ry_0 + rx_m1] + raw[ry_0 + rx_p1]) * half;
+        px[cv] = (raw[ry_m1 + rx_0] + raw[ry_p1 + rx_0]) * half;
+        px[cd] =
+            (raw[ry_m1 + rx_m1] + raw[ry_m1 + rx_p1] + raw[ry_p1 + rx_m1] + raw[ry_p1 + rx_p1])
+                * quarter;
+    } else if c0 == 1 {
+        let cv3 = 2 - ch;
+        px[1] = raw[ry_0 + rx_0];
+        px[ch] = (raw[ry_0 + rx_m1] + raw[ry_0 + rx_p1]) * half;
+        px[cv3] = (raw[ry_m1 + rx_0] + raw[ry_p1 + rx_0]) * half;
+    } else {
+        let opp = 2 - c0;
+        px[c0] = raw[ry_0 + rx_0];
+        px[1] = (raw[ry_m1 + rx_0] + raw[ry_p1 + rx_0] + raw[ry_0 + rx_m1] + raw[ry_0 + rx_p1])
+            * quarter;
+        px[opp] =
+            (raw[ry_m1 + rx_m1] + raw[ry_m1 + rx_p1] + raw[ry_p1 + rx_m1] + raw[ry_p1 + rx_p1])
+                * quarter;
+    }
+}
+
+mod vng_simd {
+    use fearless_simd::{Level, Simd, SimdBase, SimdFloat, dispatch, f32x4, f32x8, f64x4};
+
+    use super::{PhaseCode, color_at};
+    use crate::BayerPattern;
+
+    struct FlatTermF32 {
+        off1: isize,
+        off2: isize,
+        ch: usize,
+        w: [f32; 8],
+    }
+
+    struct FlatNeighbor {
+        off: isize,
+        alt_off: isize,
+        has_alt: bool,
+    }
+
+    struct FlatPhaseF32 {
+        terms: Vec<FlatTermF32>,
+        neighbors: [FlatNeighbor; 8],
+        color: usize,
+    }
+
+    #[inline(always)]
+    fn process_rows_f32_impl<S: Simd, const CHANNELS: usize>(
+        simd: S,
+        strip: &[[f32; 4]],
+        flat_phases: &[FlatPhaseF32; 4],
+        y0: usize,
+        width: usize,
+        pw: usize,
+        out: &mut [f32],
+    ) {
+        let split_green = CHANNELS == 4;
+        let row_stride = width * 3;
+        let half4 = f32x4::splat(simd, 0.5);
+        let zero8 = f32x8::splat(simd, 0.0);
+        let zero4 = f32x4::splat(simd, 0.0);
+
+        for (dy, out_row) in out.chunks_exact_mut(row_stride).enumerate() {
+            let gy = y0 + dy;
+            let sy = dy + 2;
+            let gy_parity = (gy & 1) * 2;
+            let phase_pair = [&flat_phases[gy_parity], &flat_phases[gy_parity + 1]];
+
+            for (x, pixel) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let phase = phase_pair[x & 1];
+                let center_idx = (sy * pw + x + 2) as isize;
+
+                let mut grads_v = zero8;
+                for t in &phase.terms {
+                    let v1 = strip[(center_idx + t.off1) as usize][t.ch];
+                    let v2 = strip[(center_idx + t.off2) as usize][t.ch];
+                    let diff = (v1 - v2).abs();
+                    let wv = f32x8::from_slice(simd, &t.w);
+                    grads_v = wv.mul_add(f32x8::splat(simd, diff), grads_v);
+                }
+                let mut grads = [0.0_f32; 8];
+                grads_v.store_slice(&mut grads);
+
+                let mut minimum = grads[0];
+                let mut maximum = grads[0];
+                for &g in &grads[1..] {
+                    minimum = minimum.min(g);
+                    maximum = maximum.max(g);
+                }
+
+                let center = strip[center_idx as usize];
+                if maximum == 0.0 {
+                    pixel[0] = center[0];
+                    pixel[1] = if split_green {
+                        (center[1] + center[3]) * 0.5
+                    } else {
+                        center[1]
+                    };
+                    pixel[2] = center[2];
+                    continue;
+                }
+
+                let threshold = minimum + maximum * 0.5;
+                let color = phase.color;
+                let mut sums_v = zero4;
+                let mut count = 0_usize;
+
+                for (index, step) in phase.neighbors.iter().enumerate() {
+                    if grads[index] <= threshold {
+                        let mut nb = strip[(center_idx + step.off) as usize];
+                        if step.has_alt {
+                            let alt = strip[(center_idx + step.alt_off) as usize];
+                            nb[color] = (center[color] + alt[color]) * 0.5;
+                        }
+                        sums_v += f32x4::from_slice(simd, &nb);
+                        count += 1;
+                    }
+                }
+
+                let own_s = center[color];
+                let mut sums = [0.0_f32; 4];
+                sums_v.store_slice(&mut sums);
+                let inv_count = 1.0_f32 / count as f32;
+                let diff_v = (sums_v - f32x4::splat(simd, sums[color]))
+                    * f32x4::splat(simd, inv_count)
+                    + f32x4::splat(simd, own_s);
+                let mut out_c = [0.0_f32; 4];
+                let _ = half4;
+                diff_v.store_slice(&mut out_c);
+                out_c[color] = own_s;
+
+                pixel[0] = out_c[0];
+                pixel[1] = if split_green {
+                    (out_c[1] + out_c[3]) * 0.5
+                } else {
+                    out_c[1]
+                };
+                pixel[2] = out_c[2];
+            }
+        }
+    }
+
+    pub(super) fn process_rows_f32<const CHANNELS: usize>(
+        strip: &[[f32; 4]],
+        phases: &[PhaseCode; 4],
+        pattern: BayerPattern,
+        y0: usize,
+        width: usize,
+        pw: usize,
+        out: &mut [f32],
+    ) {
+        let split_green = CHANNELS == 4;
+        let pwi = pw as isize;
+        let flat_phases: [FlatPhaseF32; 4] = std::array::from_fn(|idx| {
+            let phase = &phases[idx];
+            let terms = phase
+                .terms
+                .iter()
+                .map(|t| {
+                    let wt = if t.double_weight { 2.0_f32 } else { 1.0_f32 };
+                    let w = std::array::from_fn(|g| {
+                        if (t.grad_mask & (1 << g)) != 0 {
+                            wt
+                        } else {
+                            0.0_f32
+                        }
+                    });
+                    FlatTermF32 {
+                        off1: t.dy1 as isize * pwi + t.dx1 as isize,
+                        off2: t.dy2 as isize * pwi + t.dx2 as isize,
+                        ch: t.channel as usize,
+                        w,
+                    }
+                })
+                .collect();
+            let neighbors = phase.neighbors.map(|n| FlatNeighbor {
+                off: n.dy as isize * pwi + n.dx as isize,
+                alt_off: n.alt_dy as isize * pwi + n.alt_dx as isize,
+                has_alt: n.has_alt,
+            });
+            let row = (idx / 2) as i32;
+            let col = (idx % 2) as i32;
+            FlatPhaseF32 {
+                terms,
+                neighbors,
+                color: color_at(pattern, col, row, split_green),
+            }
+        });
+
+        dispatch!(Level::new(), simd => process_rows_f32_impl::<_, CHANNELS>(
+            simd, strip, &flat_phases, y0, width, pw, out
+        ));
+    }
+
+    struct FlatTermF64 {
+        off1: isize,
+        off2: isize,
+        ch: usize,
+        w_lo: [f64; 4],
+        w_hi: [f64; 4],
+    }
+
+    struct FlatPhaseF64 {
+        terms: Vec<FlatTermF64>,
+        neighbors: [FlatNeighbor; 8],
+        color: usize,
+    }
+
+    #[inline(always)]
+    fn process_rows_f64_impl<S: Simd, const CHANNELS: usize>(
+        simd: S,
+        strip: &[[f64; 4]],
+        flat_phases: &[FlatPhaseF64; 4],
+        y0: usize,
+        width: usize,
+        pw: usize,
+        out: &mut [f64],
+    ) {
+        let split_green = CHANNELS == 4;
+        let row_stride = width * 3;
+        let zero4 = f64x4::splat(simd, 0.0);
+
+        for (dy, out_row) in out.chunks_exact_mut(row_stride).enumerate() {
+            let gy = y0 + dy;
+            let sy = dy + 2;
+            let gy_parity = (gy & 1) * 2;
+            let phase_pair = [&flat_phases[gy_parity], &flat_phases[gy_parity + 1]];
+
+            for (x, pixel) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let phase = phase_pair[x & 1];
+                let center_idx = (sy * pw + x + 2) as isize;
+
+                let mut glo = zero4;
+                let mut ghi = zero4;
+                for t in &phase.terms {
+                    let v1 = strip[(center_idx + t.off1) as usize][t.ch];
+                    let v2 = strip[(center_idx + t.off2) as usize][t.ch];
+                    let d = f64x4::splat(simd, (v1 - v2).abs());
+                    glo = f64x4::from_slice(simd, &t.w_lo).mul_add(d, glo);
+                    ghi = f64x4::from_slice(simd, &t.w_hi).mul_add(d, ghi);
+                }
+                let mut grads = [0.0_f64; 8];
+                glo.store_slice(&mut grads[0..4]);
+                ghi.store_slice(&mut grads[4..8]);
+
+                let mut minimum = grads[0];
+                let mut maximum = grads[0];
+                for &g in &grads[1..] {
+                    minimum = minimum.min(g);
+                    maximum = maximum.max(g);
+                }
+
+                let center = strip[center_idx as usize];
+                if maximum == 0.0 {
+                    pixel[0] = center[0];
+                    pixel[1] = if split_green {
+                        (center[1] + center[3]) * 0.5
+                    } else {
+                        center[1]
+                    };
+                    pixel[2] = center[2];
+                    continue;
+                }
+
+                let threshold = minimum + maximum * 0.5;
+                let color = phase.color;
+                let mut sums_v = zero4;
+                let mut count = 0_usize;
+
+                for (index, step) in phase.neighbors.iter().enumerate() {
+                    if grads[index] <= threshold {
+                        let mut nb = strip[(center_idx + step.off) as usize];
+                        if step.has_alt {
+                            let alt = strip[(center_idx + step.alt_off) as usize];
+                            nb[color] = (center[color] + alt[color]) * 0.5;
+                        }
+                        sums_v += f64x4::from_slice(simd, &nb);
+                        count += 1;
+                    }
+                }
+
+                let own_s = center[color];
+                let mut sums = [0.0_f64; 4];
+                sums_v.store_slice(&mut sums);
+                let inv_count = 1.0_f64 / count as f64;
+                let diff_v = (sums_v - f64x4::splat(simd, sums[color]))
+                    * f64x4::splat(simd, inv_count)
+                    + f64x4::splat(simd, own_s);
+                let mut out_c = [0.0_f64; 4];
+                diff_v.store_slice(&mut out_c);
+                out_c[color] = own_s;
+
+                pixel[0] = out_c[0];
+                pixel[1] = if split_green {
+                    (out_c[1] + out_c[3]) * 0.5
+                } else {
+                    out_c[1]
+                };
+                pixel[2] = out_c[2];
+            }
+        }
+    }
+
+    pub(super) fn process_rows_f64<const CHANNELS: usize>(
+        strip: &[[f64; 4]],
+        phases: &[PhaseCode; 4],
+        pattern: BayerPattern,
+        y0: usize,
+        width: usize,
+        pw: usize,
+        out: &mut [f64],
+    ) {
+        let split_green = CHANNELS == 4;
+        let pwi = pw as isize;
+        let flat_phases: [FlatPhaseF64; 4] = std::array::from_fn(|idx| {
+            let phase = &phases[idx];
+            let terms = phase
+                .terms
+                .iter()
+                .map(|t| {
+                    let wt = if t.double_weight { 2.0_f64 } else { 1.0_f64 };
+                    let w_lo = std::array::from_fn(|g| {
+                        if (t.grad_mask & (1 << g)) != 0 {
+                            wt
+                        } else {
+                            0.0_f64
+                        }
+                    });
+                    let w_hi = std::array::from_fn(|g| {
+                        if (t.grad_mask & (1 << (g + 4))) != 0 {
+                            wt
+                        } else {
+                            0.0_f64
+                        }
+                    });
+                    FlatTermF64 {
+                        off1: t.dy1 as isize * pwi + t.dx1 as isize,
+                        off2: t.dy2 as isize * pwi + t.dx2 as isize,
+                        ch: t.channel as usize,
+                        w_lo,
+                        w_hi,
+                    }
+                })
+                .collect();
+            let neighbors = phase.neighbors.map(|n| FlatNeighbor {
+                off: n.dy as isize * pwi + n.dx as isize,
+                alt_off: n.alt_dy as isize * pwi + n.alt_dx as isize,
+                has_alt: n.has_alt,
+            });
+            let row = (idx / 2) as i32;
+            let col = (idx % 2) as i32;
+            FlatPhaseF64 {
+                terms,
+                neighbors,
+                color: color_at(pattern, col, row, split_green),
+            }
+        });
+
+        dispatch!(Level::new(), simd => process_rows_f64_impl::<_, CHANNELS>(
+            simd, strip, &flat_phases, y0, width, pw, out
+        ));
     }
 }
 
