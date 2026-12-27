@@ -1,4 +1,4 @@
-use fearless_simd::{Bytes, Level, Simd, SimdBase, dispatch, u8x16};
+use fearless_simd::{Bytes, Level, Select, Simd, SimdBase, dispatch, u8x16};
 
 /// Unpacks 10-bit MSB-packed samples into `u16`, returning the number of
 /// samples written by SIMD (caller handles any remaining tail).
@@ -796,6 +796,133 @@ fn shuffle_bytes_4_simd<S: Simd>(
         *d2 = s[2];
         *d3 = s[3];
     }
+}
+
+/// Scans `entropy[start..chunk_end]` for `0xFF` bytes using portable SIMD,
+/// unstuffing `0xFF 0x00` into `dst` and stopping before any real JPEG marker
+/// or dangling `0xFF`. Returns `(out_pos, stopped)`.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used by ljpeg when all-codecs or feature-enabled")
+)]
+#[inline]
+pub(crate) fn unstuff_entropy_chunk(
+    entropy: &[u8],
+    start: usize,
+    chunk_end: usize,
+    dst: &mut [u8],
+) -> (usize, bool) {
+    dispatch!(Level::new(), simd => unstuff_entropy_chunk_simd(simd, entropy, start, chunk_end, dst))
+}
+
+#[inline(always)]
+fn unstuff_entropy_chunk_simd<S: Simd>(
+    simd: S,
+    entropy: &[u8],
+    start: usize,
+    chunk_end: usize,
+    dst: &mut [u8],
+) -> (usize, bool) {
+    const MARKER_PREFIX: u8 = 0xFF;
+    let skip_first = start > 0 && entropy[start - 1] == MARKER_PREFIX && entropy[start] == 0;
+    let mut pos = start + usize::from(skip_first);
+    let mut out_pos = 0_usize;
+    let mut stopped = false;
+
+    let lanes = S::u8s::LEN;
+    let v_ff = S::u8s::splat(simd, MARKER_PREFIX);
+    let v_zero = S::u8s::splat(simd, 0);
+    let wlen = S::u64s::LEN;
+
+    while pos + lanes <= chunk_end {
+        let v = S::u8s::from_slice(simd, &entropy[pos..pos + lanes]);
+        let eq = v.simd_eq(v_ff);
+        let words: S::u64s = eq.select(v_ff, v_zero).bitcast();
+        let mut buf = [0_u64; 8];
+        words.store_slice(&mut buf[..wlen]);
+        let mut any = 0_u64;
+        for &w in &buf[..wlen] {
+            any |= w;
+        }
+        if any == 0 {
+            v.store_slice(&mut dst[out_pos..out_pos + lanes]);
+            out_pos += lanes;
+            pos += lanes;
+        } else {
+            let ff_offset = if cfg!(target_endian = "little") {
+                let mut found = lanes;
+                for (k, &w) in buf[..wlen].iter().enumerate() {
+                    if w != 0 {
+                        found = k * 8 + ((w.trailing_zeros() as usize) >> 3);
+                        break;
+                    }
+                }
+                found
+            } else {
+                entropy[pos..pos + lanes]
+                    .iter()
+                    .position(|&b| b == MARKER_PREFIX)
+                    .unwrap_or(lanes)
+            };
+            dst[out_pos..out_pos + ff_offset].copy_from_slice(&entropy[pos..pos + ff_offset]);
+            let ff_pos = pos + ff_offset;
+            if entropy.get(ff_pos + 1) == Some(&0) {
+                dst[out_pos + ff_offset] = MARKER_PREFIX;
+                out_pos += ff_offset + 1;
+                pos = ff_pos + 2;
+            } else {
+                out_pos += ff_offset;
+                stopped = true;
+                break;
+            }
+        }
+    }
+
+    if !stopped {
+        while pos + 8 <= chunk_end {
+            let bytes: [u8; 8] = entropy[pos..pos + 8]
+                .try_into()
+                .expect("eight-byte unstuff window is in bounds");
+            dst[out_pos..out_pos + 8].copy_from_slice(&bytes);
+            let word = u64::from_le_bytes(bytes);
+            let has_ff = (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080;
+            if has_ff == 0 {
+                out_pos += 8;
+                pos += 8;
+            } else {
+                let ff_offset = (has_ff.trailing_zeros() as usize) >> 3;
+                let ff_pos = pos + ff_offset;
+                if entropy.get(ff_pos + 1) == Some(&0) {
+                    out_pos += ff_offset + 1;
+                    pos = ff_pos + 2;
+                } else {
+                    out_pos += ff_offset;
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !stopped {
+        while pos < chunk_end {
+            let byte = entropy[pos];
+            if byte != MARKER_PREFIX {
+                dst[out_pos] = byte;
+                out_pos += 1;
+                pos += 1;
+            } else if entropy.get(pos + 1) == Some(&0) {
+                dst[out_pos] = MARKER_PREFIX;
+                out_pos += 1;
+                pos += 2;
+            } else {
+                stopped = true;
+                break;
+            }
+        }
+    }
+
+    (out_pos, stopped)
 }
 
 #[cfg(target_arch = "x86_64")]

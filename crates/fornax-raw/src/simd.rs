@@ -6,7 +6,8 @@
 use std::any::TypeId;
 
 use fearless_simd::{
-    Bytes, Level, Select, Simd, SimdBase, SimdFloat, SimdInt, SimdWiden, dispatch,
+    Bytes, Level, Select, Simd, SimdBase, SimdCvtTruncate, SimdFloat, SimdInt, SimdNarrow,
+    SimdWiden, dispatch,
 };
 
 /// Casts `&[A]` to `&[B]` if `A` and `B` are the same concrete type.
@@ -1036,6 +1037,226 @@ pub(crate) fn apply_matrix_rgb_f32(row: &mut [f32], m: [[f32; 3]; 3]) {
 
 pub(crate) fn apply_matrix_rgb_f64(row: &mut [f64], m: [[f64; 3]; 3]) {
     dispatch!(Level::new(), simd => apply_matrix_rgb_f64_impl(simd, row, m));
+}
+
+// ---------------------------------------------------------------------------
+// Round 6: Vendor decoders & DNG opcodes
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn sub_u16_saturating_impl<S: Simd>(simd: S, pixels: &mut [u16], black: u16) {
+    let n = S::u16s::LEN;
+    let v_black = S::u16s::splat(simd, black);
+    let mut chunks = pixels.chunks_exact_mut(n);
+    for chunk in &mut chunks {
+        let p = S::u16s::from_slice(simd, chunk);
+        (p.max(v_black) - v_black).store_slice(chunk);
+    }
+    for p in chunks.into_remainder() {
+        *p = p.saturating_sub(black);
+    }
+}
+
+pub(crate) fn sub_u16_saturating(pixels: &mut [u16], black: u16) {
+    dispatch!(Level::new(), simd => sub_u16_saturating_impl(simd, pixels, black));
+}
+
+#[inline(always)]
+fn add_i32_offset_clamp_u16_impl<S: Simd>(
+    simd: S,
+    pixels: &mut [u16],
+    row_offsets: &[i32],
+    base_offset: i32,
+) {
+    let n32 = S::i32s::LEN;
+    let step = S::u16s::LEN; // 2 * n32
+    let len = pixels.len().min(row_offsets.len());
+    let v_base = S::i32s::splat(simd, base_offset);
+    let v_zero = S::i32s::splat(simd, 0);
+    let v_max = S::i32s::splat(simd, 65_535);
+
+    let mut i = 0;
+    while i + step <= len {
+        let (lo_u32, hi_u32) = S::u16s::from_slice(simd, &pixels[i..i + step]).widen();
+        let o0 = S::i32s::from_slice(simd, &row_offsets[i..i + n32]);
+        let o1 = S::i32s::from_slice(simd, &row_offsets[i + n32..i + step]);
+        let lo = (lo_u32.bitcast::<S::i32s>() + v_base + o0)
+            .max(v_zero)
+            .min(v_max)
+            .bitcast::<S::u32s>();
+        let hi = (hi_u32.bitcast::<S::i32s>() + v_base + o1)
+            .max(v_zero)
+            .min(v_max)
+            .bitcast::<S::u32s>();
+        lo.relaxed_narrow(hi).store_slice(&mut pixels[i..i + step]);
+        i += step;
+    }
+    while i < len {
+        pixels[i] = (i32::from(pixels[i]) + base_offset + row_offsets[i]).clamp(0, 65_535) as u16;
+        i += 1;
+    }
+}
+
+pub(crate) fn add_i32_offset_clamp_u16(pixels: &mut [u16], row_offsets: &[i32], base_offset: i32) {
+    dispatch!(Level::new(), simd => add_i32_offset_clamp_u16_impl(simd, pixels, row_offsets, base_offset));
+}
+
+#[inline(always)]
+fn scale_u16_clamp_f32_impl<S: Simd>(simd: S, pixels: &mut [u16], gain: f32) {
+    let step = S::u16s::LEN; // 2 * S::f32s::LEN
+    let v_gain = S::f32s::splat(simd, gain);
+    let v_zero = S::f32s::splat(simd, 0.0);
+    let v_max = S::f32s::splat(simd, 65_535.0);
+
+    let mut chunks = pixels.chunks_exact_mut(step);
+    for chunk in &mut chunks {
+        let (lo_u32, hi_u32) = S::u16s::from_slice(simd, chunk).widen();
+        let f0: S::f32s = lo_u32.bitcast::<S::i32s>().to_float::<S::f32s>() * v_gain;
+        let f1: S::f32s = hi_u32.bitcast::<S::i32s>().to_float::<S::f32s>() * v_gain;
+        let c0 = f0.simd_ge(v_zero).select(f0, v_zero).min(v_max);
+        let c1 = f1.simd_ge(v_zero).select(f1, v_zero).min(v_max);
+        let u0 = S::u32s::truncate_from(c0);
+        let u1 = S::u32s::truncate_from(c1);
+        u0.relaxed_narrow(u1).store_slice(chunk);
+    }
+    for p in chunks.into_remainder() {
+        *p = (f32::from(*p) * gain).clamp(0.0, 65_535.0) as u16;
+    }
+}
+
+pub(crate) fn scale_u16_clamp_f32(pixels: &mut [u16], gain: f32) {
+    dispatch!(Level::new(), simd => scale_u16_clamp_f32_impl(simd, pixels, gain));
+}
+
+#[inline(always)]
+fn unpack_u16_le_shr4_impl<S: Simd>(simd: S, src: &[u8], dst: &mut [u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        let u16_lanes = S::u16s::LEN;
+        let byte_step = u16_lanes * 2;
+        let n = dst.len().min(src.len() / 2);
+        let mut i = 0;
+        while i + u16_lanes <= n {
+            let v: S::u16s = S::u8s::from_slice(simd, &src[i * 2..i * 2 + byte_step]).bitcast();
+            (v >> 4).store_slice(&mut dst[i..i + u16_lanes]);
+            i += u16_lanes;
+        }
+        while i < n {
+            dst[i] = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) >> 4;
+            i += 1;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let _ = simd;
+        for (d, pair) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*pair) >> 4;
+        }
+    }
+}
+
+pub(crate) fn unpack_u16_le_shr4(src: &[u8], dst: &mut [u16]) {
+    dispatch!(Level::new(), simd => unpack_u16_le_shr4_impl(simd, src, dst));
+}
+
+#[inline(always)]
+fn apply_vignette_row_f32_impl<S: Simd>(
+    simd: S,
+    row: &mut [f32],
+    row_distance: f64,
+    center_x: f64,
+    inv_max_d2: f64,
+    coefficients: &[f64; 5],
+) {
+    let n = S::f64s::LEN;
+    let mut off_buf = [0.0_f64; 8];
+    for (k, slot) in off_buf[..n].iter_mut().enumerate() {
+        *slot = k as f64;
+    }
+    let v_lane_off = S::f64s::from_slice(simd, &off_buf[..n]);
+    let v_row_dist = S::f64s::splat(simd, row_distance);
+    let v_inv_max_d2 = S::f64s::splat(simd, inv_max_d2);
+    let v_one = S::f64s::splat(simd, 1.0);
+    let c0 = S::f64s::splat(simd, coefficients[0]);
+    let c1 = S::f64s::splat(simd, coefficients[1]);
+    let c2 = S::f64s::splat(simd, coefficients[2]);
+    let c3 = S::f64s::splat(simd, coefficients[3]);
+    let c4 = S::f64s::splat(simd, coefficients[4]);
+
+    let mut col = 0;
+    let width = row.len();
+    while col + n <= width {
+        let dx = S::f64s::splat(simd, col as f64 - center_x) + v_lane_off;
+        let r2 = (dx * dx + v_row_dist) * v_inv_max_d2;
+        let gain = v_one + r2 * (c0 + r2 * (c1 + r2 * (c2 + r2 * (c3 + r2 * c4))));
+        let mut g_buf = [0.0_f64; 8];
+        gain.store_slice(&mut g_buf[..n]);
+        for k in 0..n {
+            row[col + k] *= g_buf[k] as f32;
+        }
+        col += n;
+    }
+    while col < width {
+        let r2 = ((col as f64 - center_x).powi(2) + row_distance) * inv_max_d2;
+        let gain = 1.0
+            + r2 * (coefficients[0]
+                + r2 * (coefficients[1]
+                    + r2 * (coefficients[2] + r2 * (coefficients[3] + r2 * coefficients[4]))));
+        row[col] *= gain as f32;
+        col += 1;
+    }
+}
+
+pub(crate) fn apply_vignette_row_f32(
+    row: &mut [f32],
+    row_distance: f64,
+    center_x: f64,
+    inv_max_d2: f64,
+    coefficients: &[f64; 5],
+) {
+    dispatch!(Level::new(), simd => apply_vignette_row_f32_impl(simd, row, row_distance, center_x, inv_max_d2, coefficients));
+}
+
+#[inline(always)]
+fn apply_gain_map_row_runs_impl<S: Simd>(
+    simd: S,
+    row: &mut [f32],
+    hw: &[f32],
+    runs: &[(usize, usize, usize)],
+    row_gain: &[f32],
+    row_dg: &[f32],
+) {
+    let lanes = S::f32s::LEN;
+    for &(start, end, h0) in runs {
+        let g0 = row_gain[h0];
+        let dg = row_dg[h0];
+        let vg0 = S::f32s::splat(simd, g0);
+        let vdg = S::f32s::splat(simd, dg);
+        let mut s_chunks = row[start..end].chunks_exact_mut(lanes);
+        let mut w_chunks = hw[start..end].chunks_exact(lanes);
+        for (sc, wc) in (&mut s_chunks).zip(&mut w_chunks) {
+            let s = S::f32s::from_slice(simd, sc);
+            let w = S::f32s::from_slice(simd, wc);
+            (s * vdg.mul_add(w, vg0)).store_slice(sc);
+        }
+        for (s, &w) in s_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(w_chunks.remainder())
+        {
+            *s *= g0 + dg * w;
+        }
+    }
+}
+
+pub(crate) fn apply_gain_map_row_runs(
+    row: &mut [f32],
+    hw: &[f32],
+    runs: &[(usize, usize, usize)],
+    row_gain: &[f32],
+    row_dg: &[f32],
+) {
+    dispatch!(Level::new(), simd => apply_gain_map_row_runs_impl(simd, row, hw, runs, row_gain, row_dg));
 }
 
 #[cfg(test)]

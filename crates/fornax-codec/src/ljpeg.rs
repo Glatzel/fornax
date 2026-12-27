@@ -683,53 +683,8 @@ fn unstuff_entropy_with_chunk_size(
         .map(|(chunk_index, dst)| {
             let start = chunk_index * chunk_size;
             let chunk_end = start + dst.len();
-            let skip_first =
-                start > 0 && entropy[start - 1] == MARKER_PREFIX && entropy[start] == 0;
-            let mut pos = start + usize::from(skip_first);
-            let mut out_pos = 0_usize;
-            let mut stopped = false;
-
-            while pos + 8 <= chunk_end {
-                let bytes: [u8; 8] = entropy[pos..pos + 8]
-                    .try_into()
-                    .expect("eight-byte unstuff window is in bounds");
-                dst[out_pos..out_pos + 8].copy_from_slice(&bytes);
-                let word = u64::from_le_bytes(bytes);
-                let has_ff =
-                    (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080;
-                if has_ff == 0 {
-                    out_pos += 8;
-                    pos += 8;
-                } else {
-                    let ff_offset = (has_ff.trailing_zeros() as usize) >> 3;
-                    let ff_pos = pos + ff_offset;
-                    if entropy.get(ff_pos + 1) == Some(&0) {
-                        out_pos += ff_offset + 1;
-                        pos = ff_pos + 2;
-                    } else {
-                        out_pos += ff_offset;
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            if !stopped {
-                while pos < chunk_end {
-                    let byte = entropy[pos];
-                    if byte != MARKER_PREFIX {
-                        dst[out_pos] = byte;
-                        out_pos += 1;
-                        pos += 1;
-                    } else if entropy.get(pos + 1) == Some(&0) {
-                        dst[out_pos] = MARKER_PREFIX;
-                        out_pos += 1;
-                        pos += 2;
-                    } else {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
+            let (out_pos, stopped) =
+                crate::simd::unstuff_entropy_chunk(entropy, start, chunk_end, dst);
             (start, out_pos, stopped)
         })
         .collect();
@@ -3503,5 +3458,51 @@ mod tests {
         assert_eq!(fast.components, 4);
         assert_eq!(fast.samples, slow.samples);
         assert_eq!(fast.samples, samples);
+    }
+
+    #[test]
+    fn unstuff_entropy_matches_oracle_across_chunk_sizes_and_boundaries() {
+        fn oracle(entropy: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < entropy.len() {
+                if entropy[i] != 0xFF {
+                    out.push(entropy[i]);
+                    i += 1;
+                } else if entropy.get(i + 1) == Some(&0) {
+                    out.push(0xFF);
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            out
+        }
+
+        let mut base = vec![0x3A_u8; 260];
+        for pos in [
+            0, 1, 7, 15, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96, 127, 128, 190,
+        ] {
+            base[pos] = 0xFF;
+            base[pos + 1] = 0x00;
+        }
+        // Test with terminating marker 0xFF 0xD9 and with dangling 0xFF at end.
+        let mut with_marker = base.clone();
+        with_marker[210] = 0xFF;
+        with_marker[211] = 0xD9;
+        let mut with_dangling = base;
+        with_dangling.push(0xFF);
+
+        for stream in [&with_marker[..], &with_dangling[..]] {
+            let expected = oracle(stream);
+            for &chunk_size in &[1_usize, 7, 15, 16, 31, 32, 33, 63, 64, 65, 128] {
+                let unstuffed = super::unstuff_entropy_with_chunk_size(stream, chunk_size).unwrap();
+                let mut got = Vec::new();
+                for &(s, e) in &unstuffed.spans {
+                    got.extend_from_slice(&unstuffed.storage[s..e]);
+                }
+                assert_eq!(got, expected, "chunk_size={chunk_size}");
+            }
+        }
     }
 }

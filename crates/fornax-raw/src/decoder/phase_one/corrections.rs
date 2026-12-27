@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use crate::decoder::phase_one::container::{MakerNote, RawLayout, SENSOR_CORRECTION};
 use crate::decoder::phase_one::invalid;
 use crate::error::DecodeError;
@@ -96,19 +98,48 @@ fn apply_black(
 ) -> Result<(), DecodeError> {
     let split = split_blacks(maker, layout.width, layout.height)?;
     if let Some(split) = split {
-        for row in 0..layout.height {
-            for column in 0..layout.width {
-                let index = row * layout.width + column;
-                let value = i32::from(pixels[index]) - i32::from(black)
-                    + i32::from(split.columns[row * 2 + usize::from(column >= split.split_col)])
-                    + i32::from(split.rows[column * 2 + usize::from(row >= split.split_row)]);
-                pixels[index] = clamp(value);
-            }
-        }
+        let width = layout.width;
+        let rows_top: Vec<i32> = split
+            .rows
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i32::from(pair[0]))
+            .collect();
+        let rows_bot: Vec<i32> = split
+            .rows
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i32::from(pair[1]))
+            .collect();
+        let split_col = split.split_col;
+        let split_row = split.split_row;
+        let black_i32 = i32::from(black);
+        const BAND_ROWS: usize = 32;
+        pixels
+            .par_chunks_mut(width * BAND_ROWS)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let start_row = band_idx * BAND_ROWS;
+                for (local_row, row_px) in band.chunks_exact_mut(width).enumerate() {
+                    let row = start_row + local_row;
+                    let row_offs = if row >= split_row {
+                        &rows_bot
+                    } else {
+                        &rows_top
+                    };
+                    let (left, right) = row_px.split_at_mut(split_col);
+                    let base_l = i32::from(split.columns[row * 2]) - black_i32;
+                    let base_r = i32::from(split.columns[row * 2 + 1]) - black_i32;
+                    crate::simd::add_i32_offset_clamp_u16(left, &row_offs[..split_col], base_l);
+                    crate::simd::add_i32_offset_clamp_u16(right, &row_offs[split_col..], base_r);
+                }
+            });
     } else {
-        for pixel in pixels {
-            *pixel = clamp(i32::from(*pixel) - i32::from(black));
-        }
+        pixels
+            .par_chunks_mut(65_536)
+            .for_each(|chunk| crate::simd::sub_u16_saturating(chunk, black));
     }
     Ok(())
 }
@@ -174,11 +205,21 @@ fn apply_poly_half(
             clamp_f32((polynomial[5] * value + polynomial[3]) * value + polynomial[1])
         })
         .collect();
-    for row in 0..layout.height {
-        for pixel in &mut pixels[row * layout.width + split_col..][..layout.width - split_col] {
-            *pixel = curve[usize::from(*pixel)];
-        }
-    }
+    let width = layout.width;
+    const BAND_ROWS: usize = 32;
+    pixels
+        .par_chunks_mut(width * BAND_ROWS)
+        .enumerate()
+        .for_each(|(band_idx, band)| {
+            let start_row = band_idx * BAND_ROWS;
+            for (local_row, row_px) in band.chunks_exact_mut(width).enumerate() {
+                if start_row + local_row < layout.height {
+                    for pixel in &mut row_px[split_col..width] {
+                        *pixel = curve[usize::from(*pixel)];
+                    }
+                }
+            }
+        });
     Ok(())
 }
 
@@ -197,9 +238,11 @@ fn apply_poly_full(pixels: &mut [u16], data: &[u8]) -> Result<(), DecodeError> {
             clamp_f32(result + value as f32)
         })
         .collect();
-    for pixel in pixels {
-        *pixel = curve[usize::from(*pixel)];
-    }
+    pixels.par_chunks_mut(65_536).for_each(|chunk| {
+        for pixel in chunk {
+            *pixel = curve[usize::from(*pixel)];
+        }
+    });
     Ok(())
 }
 
@@ -217,14 +260,20 @@ fn apply_quadrant_multipliers(
         1.0 + multipliers[14],
         1.0 + multipliers[18],
     ];
-    for row in 0..layout.height {
-        let row_gain = usize::from(row >= split_row) * 2;
-        for column in 0..layout.width {
-            let gain = gains[row_gain + usize::from(column >= split_col)];
-            let index = row * layout.width + column;
-            pixels[index] = clamp_f32(f32::from(pixels[index]) * gain);
-        }
-    }
+    let width = layout.width;
+    const BAND_ROWS: usize = 32;
+    pixels
+        .par_chunks_mut(width * BAND_ROWS)
+        .enumerate()
+        .for_each(|(band_idx, band)| {
+            let start_row = band_idx * BAND_ROWS;
+            for (local_row, row_px) in band.chunks_exact_mut(width).enumerate() {
+                let row_gain = usize::from(start_row + local_row >= split_row) * 2;
+                let (left, right) = row_px.split_at_mut(split_col);
+                crate::simd::scale_u16_clamp_f32(left, gains[row_gain]);
+                crate::simd::scale_u16_clamp_f32(right, gains[row_gain + 1]);
+            }
+        });
     Ok(())
 }
 
@@ -355,11 +404,19 @@ fn apply_curve_region(
     } else {
         (split_col, width)
     };
-    for row in row_start..row_end {
-        for pixel in &mut pixels[row * width + column_start..][..column_end - column_start] {
-            *pixel = curve[usize::from(*pixel)];
-        }
+    if row_start >= row_end || column_start >= column_end {
+        return;
     }
+    const BAND_ROWS: usize = 32;
+    pixels[row_start * width..row_end * width]
+        .par_chunks_mut(width * BAND_ROWS)
+        .for_each(|band| {
+            for row_px in band.chunks_exact_mut(width) {
+                for pixel in &mut row_px[column_start..column_end] {
+                    *pixel = curve[usize::from(*pixel)];
+                }
+            }
+        });
 }
 
 #[allow(
@@ -500,21 +557,29 @@ fn apply_flat(
                     .checked_add(flat_width)
                     .and_then(|end| end.checked_sub(step_x))
                     .ok_or_else(|| invalid("IIQ flat-field column range underflow"))?;
-                for column in (column_end - step_x)..column_end.min(width).min(column_limit) {
-                    let color = if colors > 2 {
-                        if row < margins.1 || column < margins.0 {
-                            return Err(invalid("IIQ flat field begins inside the sensor margin"));
-                        }
-                        usize::from(color_at(cfa, row - margins.1, column - margins.0))
-                    } else {
-                        0
-                    };
-                    if color & 1 == 0 {
-                        let index = row * width + column;
-                        pixels[index] = clamp_f32(f32::from(pixels[index]) * multipliers[color]);
+                let col_start = column_end - step_x;
+                let col_stop = column_end.min(width).min(column_limit);
+                let row_base = row * width;
+                if colors > 2 {
+                    if row < margins.1 || col_start < margins.0 {
+                        return Err(invalid("IIQ flat field begins inside the sensor margin"));
                     }
-                    for color in (0..colors).step_by(2) {
-                        multipliers[color] += multipliers[color + 1];
+                    let row_cfa = row - margins.1;
+                    for column in col_start..col_stop {
+                        let color = usize::from(color_at(cfa, row_cfa, column - margins.0));
+                        if color & 1 == 0 {
+                            let index = row_base + column;
+                            pixels[index] =
+                                clamp_f32(f32::from(pixels[index]) * multipliers[color]);
+                        }
+                        multipliers[0] += multipliers[1];
+                        multipliers[2] += multipliers[3];
+                    }
+                } else {
+                    for column in col_start..col_stop {
+                        let index = row_base + column;
+                        pixels[index] = clamp_f32(f32::from(pixels[index]) * multipliers[0]);
+                        multipliers[0] += multipliers[1];
                     }
                 }
             }
@@ -594,6 +659,7 @@ const fn color_at(cfa: [u8; 4], row: usize, column: usize) -> u8 {
     cfa[(row & 1) * 2 + (column & 1)]
 }
 
+#[cfg(test)]
 fn clamp(value: i32) -> u16 { value.clamp(0, i32::from(u16::MAX)) as u16 }
 
 fn clamp_f32(value: f32) -> u16 { value.clamp(0.0, f32::from(u16::MAX)) as u16 }
@@ -674,5 +740,128 @@ impl<'a> CorrectionBlock<'a> {
             entries.push((tag, data));
         }
         Ok(Self { entries })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fornax_tiff::TiffSource;
+
+    use super::*;
+    use crate::decoder::phase_one::container::{Compression, MakerNote, RawLayout};
+
+    fn make_maker(
+        w: usize,
+        h: usize,
+        split_col: u32,
+        split_row: u32,
+        with_split_tables: bool,
+    ) -> MakerNote {
+        // Build minimal IIQ private block at PRIVATE_BASE=8: "IIII",
+        // magic=0x0052_6177<<8, ifd_rel=12. IFD has 4-byte count + 4-byte
+        // reserved (table_start = ifd + 8) + 16-byte entries.
+        let n_entries = if with_split_tables { 4 } else { 2 };
+        let extra = if with_split_tables { h * 4 + w * 4 } else { 0 };
+        let mut buf = vec![0_u8; 8 + 12 + 8 + n_entries * 16 + extra];
+        let p = 8;
+        buf[p..p + 4].copy_from_slice(b"IIII");
+        buf[p + 4..p + 8].copy_from_slice(&(0x0052_6177_u32 << 8).to_le_bytes());
+        buf[p + 8..p + 12].copy_from_slice(&12_u32.to_le_bytes());
+        let ifd = p + 12;
+        buf[ifd..ifd + 4].copy_from_slice(&(n_entries as u32).to_le_bytes());
+        let col_off = (ifd - p + 8 + n_entries * 16) as u32;
+        let row_off = col_off + (h * 4) as u32;
+        let entries = [
+            (SPLIT_COL, 4_u32, split_col),
+            (SPLIT_ROW, 4_u32, split_row),
+            (BLACK_COL, (h * 4) as u32, col_off),
+            (BLACK_ROW, (w * 4) as u32, row_off),
+        ];
+        for (i, &(tag, size, val)) in entries[..n_entries].iter().enumerate() {
+            let e = ifd + 8 + i * 16;
+            buf[e..e + 4].copy_from_slice(&tag.to_le_bytes());
+            buf[e + 4..e + 8].copy_from_slice(&4_u32.to_le_bytes());
+            buf[e + 8..e + 12].copy_from_slice(&size.to_le_bytes());
+            buf[e + 12..e + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        MakerNote::parse(TiffSource::from_vec(buf)).unwrap()
+    }
+
+    #[test]
+    fn simd_and_parallel_corrections_match_scalar_oracle() {
+        let w = 37_usize;
+        let h = 29_usize;
+        let split_col = 19_u32;
+        let split_row = 13_u32;
+        let maker_split = make_maker(w, h, split_col, split_row, true);
+        let maker_uniform = make_maker(w, h, split_col, split_row, false);
+        let layout = RawLayout {
+            width: w,
+            height: h,
+            compression: Compression::Lossless14,
+            data_offset: 0,
+            data_size: 0,
+            strip_offset: None,
+            strip_size: None,
+        };
+        let initial: Vec<u16> = (0..w * h)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => 65_535,
+                _ => ((i * 977) & 0xffff) as u16,
+            })
+            .collect();
+
+        // 1. Uniform black
+        let mut got_u = initial.clone();
+        apply_black(&mut got_u, &layout, &maker_uniform, 512).unwrap();
+        let exp_u: Vec<u16> = initial.iter().map(|&p| p.saturating_sub(512)).collect();
+        assert_eq!(got_u, exp_u);
+
+        // 2. Split black
+        let mut got_s = initial.clone();
+        apply_black(&mut got_s, &layout, &maker_split, 512).unwrap();
+        let split = split_blacks(&maker_split, w, h).unwrap().unwrap();
+        let mut exp_s = initial.clone();
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                let v = i32::from(exp_s[idx]) - 512
+                    + i32::from(split.columns[r * 2 + usize::from(c >= split.split_col)])
+                    + i32::from(split.rows[c * 2 + usize::from(r >= split.split_row)]);
+                exp_s[idx] = clamp(v);
+            }
+        }
+        assert_eq!(got_s, exp_s);
+
+        // 3. Quadrant multipliers
+        let mut quad_data = [0_u8; 19 * 4];
+        for i in 0..19 {
+            let v = match i {
+                4 => -1.5_f32,
+                10 => 0.25,
+                14 => 2.5,
+                _ => 0.05,
+            };
+            quad_data[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut got_q = initial.clone();
+        apply_quadrant_multipliers(&mut got_q, &layout, &maker_split, &quad_data).unwrap();
+        let mults = f32_array::<19>(&quad_data, "q").unwrap();
+        let gains = [
+            1.0 + mults[4],
+            1.0 + mults[10],
+            1.0 + mults[14],
+            1.0 + mults[18],
+        ];
+        let mut exp_q = initial.clone();
+        for r in 0..h {
+            let rg = usize::from(r >= split_row as usize) * 2;
+            for c in 0..w {
+                let g = gains[rg + usize::from(c >= split_col as usize)];
+                exp_q[r * w + c] = clamp_f32(f32::from(exp_q[r * w + c]) * g);
+            }
+        }
+        assert_eq!(got_q, exp_q);
     }
 }

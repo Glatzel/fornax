@@ -1,4 +1,5 @@
 use fornax_codec::SampleFormat;
+use fornax_large_alloc::zeroed_samples;
 use rayon::prelude::*;
 
 use crate::decoder::sony::error::invalid;
@@ -62,39 +63,45 @@ pub fn decode(
         )));
     }
     let curve = Curve::new(curve_knots);
-    let mut output = vec![0_u16; sample_count];
+    let mut output = zeroed_samples::<u16>(sample_count).map_err(|e| invalid(e.to_string()))?;
+    const BAND_ROWS: usize = 32;
+    let width = geometry.width;
     output
-        .par_chunks_exact_mut(geometry.width)
+        .par_chunks_mut(width * BAND_ROWS)
         .enumerate()
-        .for_each(|(row, values)| {
-            let start = row * geometry.width;
-            curve.decode_row(&encoded[start..start + geometry.width], values);
+        .for_each(|(band_idx, band)| {
+            let start_row = band_idx * BAND_ROWS;
+            for (local_row, values) in band.chunks_exact_mut(width).enumerate() {
+                let start = (start_row + local_row) * width;
+                curve.decode_row(&encoded[start..start + width], values);
+            }
         });
     buffer_u16(geometry.width, geometry.height, output)
 }
 
 struct Curve {
-    table: Vec<(u16, u16)>,
+    even_table: Box<[(u16, u16); 2048]>,
 }
 
 impl Curve {
     fn new(knots: Option<[u16; 4]>) -> Self {
         let curve = curve(knots);
-        let table = curve
-            .iter()
-            .enumerate()
-            .map(|(index, center)| {
-                let lower = if index > 0 { curve[index - 1] } else { *center };
-                let upper = curve.get(index + 1).copied().unwrap_or(*center);
-                let base = if *center == 0 {
-                    0
-                } else {
-                    center - (upper - lower + 2) / 4
-                };
-                (base, upper - lower)
-            })
-            .collect();
-        Self { table }
+        let mut even_table = vec![(0_u16, 0_u16); 2048];
+        for (i, slot) in even_table.iter_mut().enumerate() {
+            let index = i << 1;
+            let center = curve[index];
+            let lower = if index > 0 { curve[index - 1] } else { center };
+            let upper = curve.get(index + 1).copied().unwrap_or(center);
+            let base = if center == 0 {
+                0
+            } else {
+                center - (upper - lower + 2) / 4
+            };
+            *slot = (base, upper - lower);
+        }
+        Self {
+            even_table: even_table.into_boxed_slice().try_into().unwrap(),
+        }
     }
 
     fn decode_row(&self, source: &[u8], output: &mut [u16]) {
@@ -105,6 +112,45 @@ impl Curve {
         let mut column = 0_usize;
         let mut offset = 0_usize;
         while column + 30 < output.len() {
+            if let Some(bytes16) = source.get(offset..offset + 16) {
+                let raw = u128::from_le_bytes(bytes16.try_into().expect("16 bytes"));
+                let header = raw as u32;
+                let maximum_index = ((header >> 22) & 0x0f) as usize;
+                let minimum_index = ((header >> 26) & 0x0f) as usize;
+                if maximum_index != minimum_index {
+                    let maximum = (header & 0x7ff) as u16;
+                    let minimum = ((header >> 11) & 0x7ff) as u16;
+                    let diff = i32::from(maximum) - i32::from(minimum);
+                    let shift = u32::from(diff >= 0x80)
+                        + u32::from(diff >= 0x100)
+                        + u32::from(diff >= 0x200)
+                        + u32::from(diff >= 0x400);
+                    let mut bits = raw >> 30;
+                    let dst = &mut output[column..column + 31];
+                    for index in 0..16 {
+                        let raw_val = if index == maximum_index {
+                            maximum
+                        } else if index == minimum_index {
+                            minimum
+                        } else {
+                            let delta = (bits & 0x7f) as u16;
+                            bits >>= 7;
+                            ((delta << shift) + minimum).min(0x7ff)
+                        };
+                        let (base, delta) = self.even_table[usize::from(raw_val & 0x7ff)];
+                        let value =
+                            u32::from(base) + ((u32::from(delta) * (random & 2047) + 1024) >> 12);
+                        random = 15_700_u32
+                            .wrapping_mul(random & 0xffff)
+                            .wrapping_add(random >> 16);
+                        dst[index * 2] = value.min(u32::from(u16::MAX)) as u16;
+                    }
+                    column += 32;
+                    column -= if column & 1 == 1 { 1 } else { 31 };
+                    offset += 16;
+                    continue;
+                }
+            }
             let mut block = [0_u8; 18];
             if let Some(bytes) = source.get(offset..offset + 18) {
                 block.copy_from_slice(bytes);
@@ -112,17 +158,15 @@ impl Curve {
                 let count = bytes.len().min(18);
                 block[..count].copy_from_slice(&bytes[..count]);
             }
-            let mut pixels = decode_block(&block);
-            for pixel in &mut pixels {
-                let (base, delta) = self.table[usize::from(*pixel << 1)];
+            let pixels = decode_block(&block);
+            let dst = &mut output[column..column + 31];
+            for (index, pixel) in pixels.into_iter().enumerate() {
+                let (base, delta) = self.even_table[usize::from(pixel & 0x7ff)];
                 let value = u32::from(base) + ((u32::from(delta) * (random & 2047) + 1024) >> 12);
                 random = 15_700_u32
                     .wrapping_mul(random & 0xffff)
                     .wrapping_add(random >> 16);
-                *pixel = value.min(u32::from(u16::MAX)) as u16;
-            }
-            for (index, pixel) in pixels.into_iter().enumerate() {
-                output[column + index * 2] = pixel;
+                dst[index * 2] = value.min(u32::from(u16::MAX)) as u16;
             }
             column += 32;
             column -= if column & 1 == 1 { 1 } else { 31 };
@@ -137,10 +181,11 @@ fn decode_block(block: &[u8; 18]) -> [u16; 16] {
     let minimum = ((header >> 11) & 0x7ff) as i32;
     let maximum_index = ((header >> 22) & 0x0f) as usize;
     let minimum_index = ((header >> 26) & 0x0f) as usize;
-    let mut shift = 0_u32;
-    while shift < 4 && (0x80_i32 << shift) <= maximum - minimum {
-        shift += 1;
-    }
+    let diff = maximum - minimum;
+    let shift = u32::from(diff >= 0x80)
+        + u32::from(diff >= 0x100)
+        + u32::from(diff >= 0x200)
+        + u32::from(diff >= 0x400);
     let mut bit = 30_usize;
     let mut pixels = [0_u16; 16];
     for (index, pixel) in pixels.iter_mut().enumerate() {
@@ -199,5 +244,61 @@ mod tests {
         assert_eq!(pixels[0], 100);
         assert_eq!(pixels[1], 50);
         assert!(pixels[2..].iter().all(|value| *value == 50));
+    }
+
+    #[test]
+    fn decode_row_fast_path_matches_scalar_decode_block() {
+        let knots = Some([8000_u16, 10400, 12900, 14100]);
+        let curve_obj = super::Curve::new(knots);
+        let full_curve = curve(knots);
+        let full_table: Vec<(u16, u16)> = full_curve
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let l = if i > 0 { full_curve[i - 1] } else { *c };
+                let u = full_curve.get(i + 1).copied().unwrap_or(*c);
+                let base = if *c == 0 { 0 } else { *c - (u - l + 2) / 4 };
+                (base, u - l)
+            })
+            .collect();
+
+        for width in [64_usize, 97, 128] {
+            let mut src: Vec<u8> = (0..width + 4)
+                .map(|i| ((i * 179 + 29) & 0xff) as u8)
+                .collect();
+            // Force a block with max_idx == min_idx and a block with max < min.
+            src[0..4].fill(0);
+            if src.len() >= 20 {
+                let hdr = 10_u32 | (500_u32 << 11) | (3 << 22) | (7 << 26);
+                src[16..20].copy_from_slice(&hdr.to_le_bytes());
+            }
+
+            let mut got = vec![0_u16; width];
+            curve_obj.decode_row(&src[..width], &mut got);
+
+            let mut exp = vec![0_u16; width];
+            let mut random = u32::from(u16::from_le_bytes([src[0], src[1]]));
+            let mut col = 0_usize;
+            let mut off = 0_usize;
+            while col + 30 < width {
+                let mut block = [0_u8; 18];
+                let avail = src[..width]
+                    .get(off..off + 18)
+                    .unwrap_or_else(|| &src[off..width]);
+                block[..avail.len()].copy_from_slice(avail);
+                for (i, px) in decode_block(&block).into_iter().enumerate() {
+                    let (base, delta) = full_table[usize::from(px << 1)];
+                    let v = u32::from(base) + ((u32::from(delta) * (random & 2047) + 1024) >> 12);
+                    random = 15_700_u32
+                        .wrapping_mul(random & 0xffff)
+                        .wrapping_add(random >> 16);
+                    exp[col + i * 2] = v.min(u32::from(u16::MAX)) as u16;
+                }
+                col += 32;
+                col -= if col & 1 == 1 { 1 } else { 31 };
+                off += 16;
+            }
+            assert_eq!(got, exp, "arw2 row mismatch for width={width}");
+        }
     }
 }
