@@ -971,6 +971,7 @@ dependencies = [
 name = "fornax-tiff"
 version = "0.0.17"
 dependencies = [
+ "fearless_simd",
  "fornax-codec",
  "fornax-core",
  "fornax-devtool",
@@ -978,6 +979,7 @@ dependencies = [
  "image 0.25.9",
  "mischief-api",
  "num_enum",
+ "rayon",
  "rstest",
  "strum",
 ]

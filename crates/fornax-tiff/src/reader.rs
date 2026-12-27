@@ -2,6 +2,7 @@
 
 use fornax_codec::{ByteOrder, DecodeRequest, ICodecDecode, Predictor, SampleBuffer, SampleFormat};
 use fornax_core::{MonoImage, RgbImage, RgbaImage, UvImage};
+use rayon::prelude::*;
 
 use crate::constants::{PhotometricInterpretation, PlanarConfiguration, SampleFormatTag, TiffTag};
 use crate::image::{
@@ -268,9 +269,8 @@ fn validate_chunk_bounds(layout: &RasterLayout, source_len: usize) -> Result<(),
 
 fn invert_white_is_zero_u8(data: &mut [u8], bits: u16) {
     let max_val = ((1_u16 << bits) - 1) as u8;
-    for value in data {
-        *value = max_val.saturating_sub(*value);
-    }
+    data.par_chunks_mut(65_536)
+        .for_each(|chunk| crate::simd::invert_white_is_zero_u8_chunk(chunk, max_val));
 }
 
 fn invert_white_is_zero_u16(data: &mut [u16], bits: u16) {
@@ -279,9 +279,8 @@ fn invert_white_is_zero_u16(data: &mut [u16], bits: u16) {
     } else {
         (1_u16 << bits) - 1
     };
-    for value in data {
-        *value = max_val.saturating_sub(*value);
-    }
+    data.par_chunks_mut(65_536)
+        .for_each(|chunk| crate::simd::invert_white_is_zero_u16_chunk(chunk, max_val));
 }
 
 fn invert_white_is_zero_u32(data: &mut [u32], bits: u16) {
@@ -290,9 +289,8 @@ fn invert_white_is_zero_u32(data: &mut [u32], bits: u16) {
     } else {
         (1_u32 << bits) - 1
     };
-    for value in data {
-        *value = max_val.saturating_sub(*value);
-    }
+    data.par_chunks_mut(65_536)
+        .for_each(|chunk| crate::simd::invert_white_is_zero_u32_chunk(chunk, max_val));
 }
 
 fn chunky_buffer_to_tiff_image(

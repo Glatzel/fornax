@@ -639,7 +639,7 @@ mod image_write {
 
     fn typed_to_interleaved<T>(typed: &TypedTiffImage<T>) -> Result<Vec<T>, TiffIoError>
     where
-        T: image::Primitive,
+        T: crate::simd::TiffSimdSample,
     {
         match typed {
             TypedTiffImage::Mono(img) => Ok(img.as_raw().clone()),
@@ -655,7 +655,7 @@ mod image_write {
 
     fn typed_to_planes<T>(typed: &TypedTiffImage<T>) -> Result<Vec<MonoImage<T>>, TiffIoError>
     where
-        T: image::Primitive,
+        T: crate::simd::TiffSimdSample,
     {
         match typed {
             TypedTiffImage::Mono(img) => Ok(vec![img.clone()]),
