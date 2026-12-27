@@ -556,17 +556,34 @@ fn apply_opcode_band(
             gains,
         ),
         Opcode::DeltaPerRow { region, values } => {
-            for_each_region_band(
-                *region,
-                width,
-                height,
-                scratch_start_row,
-                scratch_end_row,
-                |index, _, row| {
-                    let offset = (row - region.top as usize) / region.row_pitch as usize;
-                    samples[index] += values.get(offset).copied().unwrap_or(0.0) * 65_535.0;
-                },
-            );
+            if region.plane == 0 && region.planes > 0 && region.col_pitch == 1 {
+                let top = (region.top as usize).max(scratch_start_row);
+                let bottom = (region.bottom as usize).min(height).min(scratch_end_row);
+                let left = region.left as usize;
+                let right = (region.right as usize).min(width);
+                if top < bottom && left < right {
+                    for row in (top..bottom).step_by(region.row_pitch as usize) {
+                        let offset = (row - region.top as usize) / region.row_pitch as usize;
+                        let delta = values.get(offset).copied().unwrap_or(0.0) * 65_535.0;
+                        let row_base = (row - scratch_start_row) * width;
+                        for s in &mut samples[row_base + left..row_base + right] {
+                            *s += delta;
+                        }
+                    }
+                }
+            } else {
+                for_each_region_band(
+                    *region,
+                    width,
+                    height,
+                    scratch_start_row,
+                    scratch_end_row,
+                    |index, _, row| {
+                        let offset = (row - region.top as usize) / region.row_pitch as usize;
+                        samples[index] += values.get(offset).copied().unwrap_or(0.0) * 65_535.0;
+                    },
+                );
+            }
         }
         Opcode::DeltaPerColumn { region, values } => {
             for_each_region_band(
@@ -582,17 +599,34 @@ fn apply_opcode_band(
             );
         }
         Opcode::ScalePerRow { region, values } => {
-            for_each_region_band(
-                *region,
-                width,
-                height,
-                scratch_start_row,
-                scratch_end_row,
-                |index, _, row| {
-                    let offset = (row - region.top as usize) / region.row_pitch as usize;
-                    samples[index] *= values.get(offset).copied().unwrap_or(1.0);
-                },
-            );
+            if region.plane == 0 && region.planes > 0 && region.col_pitch == 1 {
+                let top = (region.top as usize).max(scratch_start_row);
+                let bottom = (region.bottom as usize).min(height).min(scratch_end_row);
+                let left = region.left as usize;
+                let right = (region.right as usize).min(width);
+                if top < bottom && left < right {
+                    for row in (top..bottom).step_by(region.row_pitch as usize) {
+                        let offset = (row - region.top as usize) / region.row_pitch as usize;
+                        let scale = values.get(offset).copied().unwrap_or(1.0);
+                        let row_base = (row - scratch_start_row) * width;
+                        for s in &mut samples[row_base + left..row_base + right] {
+                            *s *= scale;
+                        }
+                    }
+                }
+            } else {
+                for_each_region_band(
+                    *region,
+                    width,
+                    height,
+                    scratch_start_row,
+                    scratch_end_row,
+                    |index, _, row| {
+                        let offset = (row - region.top as usize) / region.row_pitch as usize;
+                        samples[index] *= values.get(offset).copied().unwrap_or(1.0);
+                    },
+                );
+            }
         }
         Opcode::ScalePerColumn { region, values } => {
             for_each_region_band(
@@ -657,26 +691,21 @@ fn apply_vignette(
     if max_distance_squared <= 0.0 || !max_distance_squared.is_finite() {
         return;
     }
+    let inv_max_d2 = 1.0 / max_distance_squared;
     for row in scratch_start_row..scratch_end_row {
         let row_distance = (row as f64 - center_y).powi(2);
-        for column in 0..width {
-            let radius_squared =
-                ((column as f64 - center_x).powi(2) + row_distance) / max_distance_squared;
-            let gain = 1.0
-                + radius_squared
-                    * (coefficients[0]
-                        + radius_squared
-                            * (coefficients[1]
-                                + radius_squared
-                                    * (coefficients[2]
-                                        + radius_squared
-                                            * (coefficients[3]
-                                                + radius_squared * coefficients[4]))));
-            samples[(row - scratch_start_row) * width + column] *= gain as f32;
-        }
+        let row_base = (row - scratch_start_row) * width;
+        crate::simd::apply_vignette_row_f32(
+            &mut samples[row_base..row_base + width],
+            row_distance,
+            center_x,
+            inv_max_d2,
+            coefficients,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_gain_map(
     samples: &mut [f32],
     width: usize,
@@ -706,24 +735,86 @@ fn apply_gain_map(
         return;
     }
     let top = (region.top as usize).max(scratch_start_row);
-    let bottom = (region.bottom as usize).min(height);
-    let bottom = bottom.min(scratch_end_row);
+    let bottom = (region.bottom as usize).min(height).min(scratch_end_row);
     let left = region.left as usize;
     let right = (region.right as usize).min(width);
-    for row in (top..bottom).step_by(region.row_pitch as usize) {
-        let (v0, v1, vertical_weight) =
-            interpolate_index(row as f64 / height as f64, origin_v, spacing_v, points_v);
-        for column in (left..right).step_by(region.col_pitch as usize) {
-            let (h0, h1, horizontal_weight) =
+    if top >= bottom || left >= right {
+        return;
+    }
+
+    let mut row_gain = vec![0.0_f32; points_h];
+    let mut row_dg = vec![0.0_f32; points_h];
+
+    if region.col_pitch == 1 {
+        let row_span = right - left;
+        let mut hw_buf = Vec::with_capacity(row_span);
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for (local_col, column) in (left..right).enumerate() {
+            let (h0, _h1, hw) =
                 interpolate_index(column as f64 / width as f64, origin_h, spacing_h, points_h);
-            let top_left = gains[(v0 * points_h + h0) * map_planes];
-            let top_right = gains[(v0 * points_h + h1) * map_planes];
-            let bottom_left = gains[(v1 * points_h + h0) * map_planes];
-            let bottom_right = gains[(v1 * points_h + h1) * map_planes];
-            let top_gain = top_left + (top_right - top_left) * horizontal_weight;
-            let bottom_gain = bottom_left + (bottom_right - bottom_left) * horizontal_weight;
-            samples[(row - scratch_start_row) * width + column] *=
-                top_gain + (bottom_gain - top_gain) * vertical_weight;
+            hw_buf.push(hw);
+            if let Some(last) = runs.last_mut()
+                && last.2 == h0
+            {
+                last.1 = local_col + 1;
+            } else {
+                runs.push((local_col, local_col + 1, h0));
+            }
+        }
+
+        for row in (top..bottom).step_by(region.row_pitch as usize) {
+            let (v0, v1, vw) =
+                interpolate_index(row as f64 / height as f64, origin_v, spacing_v, points_v);
+            let row0 = v0 * points_h;
+            let row1 = v1 * points_h;
+            for h in 0..points_h {
+                let tl = gains[(row0 + h) * map_planes];
+                let bl = gains[(row1 + h) * map_planes];
+                row_gain[h] = tl + (bl - tl) * vw;
+            }
+            for h in 0..points_h - 1 {
+                row_dg[h] = row_gain[h + 1] - row_gain[h];
+            }
+            row_dg[points_h - 1] = 0.0;
+
+            let row_base = (row - scratch_start_row) * width;
+            crate::simd::apply_gain_map_row_runs(
+                &mut samples[row_base + left..row_base + right],
+                &hw_buf,
+                &runs,
+                &row_gain,
+                &row_dg,
+            );
+        }
+    } else {
+        let h_table: Vec<(usize, usize, f32)> = (left..right)
+            .step_by(region.col_pitch as usize)
+            .map(|column| {
+                let (h0, _h1, hw) =
+                    interpolate_index(column as f64 / width as f64, origin_h, spacing_h, points_h);
+                (column, h0, hw)
+            })
+            .collect();
+
+        for row in (top..bottom).step_by(region.row_pitch as usize) {
+            let (v0, v1, vw) =
+                interpolate_index(row as f64 / height as f64, origin_v, spacing_v, points_v);
+            let row0 = v0 * points_h;
+            let row1 = v1 * points_h;
+            for h in 0..points_h {
+                let tl = gains[(row0 + h) * map_planes];
+                let bl = gains[(row1 + h) * map_planes];
+                row_gain[h] = tl + (bl - tl) * vw;
+            }
+            for h in 0..points_h - 1 {
+                row_dg[h] = row_gain[h + 1] - row_gain[h];
+            }
+            row_dg[points_h - 1] = 0.0;
+
+            let row_base = (row - scratch_start_row) * width;
+            for &(column, h0, hw) in &h_table {
+                samples[row_base + column] *= row_gain[h0] + row_dg[h0] * hw;
+            }
         }
     }
 }
@@ -1151,5 +1242,84 @@ mod tests {
         let parsed = parse(&list(&[opcode(5, &bad_out)])).unwrap();
         assert!(parsed.is_exact_identity(SampleDomain::Integer { max_sample: 16383 }, 4, 4));
         assert!(!parsed.is_exact_identity(SampleDomain::Integer { max_sample: 16383 }, 4, 11));
+    }
+
+    #[test]
+    fn simd_vignette_and_gain_map_match_scalar_oracle() {
+        let w = 37_usize;
+        let h = 23_usize;
+        let coeffs = [0.12_f64, -0.04, 0.015, -0.003, 0.0005];
+        let mut got_vig: Vec<f32> = (0..w * h).map(|i| 100.0 + (i % 97) as f32).collect();
+        let mut exp_vig = got_vig.clone();
+        super::apply_vignette(&mut got_vig, w, h, 0, h, &coeffs, 0.45, 0.55);
+        let cx = 0.45 * w as f64;
+        let cy = 0.55 * h as f64;
+        let max_d2 = [
+            (0.0, 0.0),
+            (w as f64, 0.0),
+            (0.0, h as f64),
+            (w as f64, h as f64),
+        ]
+        .into_iter()
+        .map(|(x, y)| (x - cx).powi(2) + (y - cy).powi(2))
+        .fold(0.0_f64, f64::max);
+        for r in 0..h {
+            for c in 0..w {
+                let r2 = ((c as f64 - cx).powi(2) + (r as f64 - cy).powi(2)) / max_d2;
+                let g = 1.0
+                    + r2 * (coeffs[0]
+                        + r2 * (coeffs[1] + r2 * (coeffs[2] + r2 * (coeffs[3] + r2 * coeffs[4]))));
+                exp_vig[r * w + c] *= g as f32;
+            }
+        }
+        for (i, (&a, &e)) in got_vig.iter().zip(&exp_vig).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4,
+                "vignette mismatch at {i}: {a} vs {e}"
+            );
+        }
+
+        let gains: Vec<f32> = (0..5 * 17).map(|i| 0.9 + (i % 13) as f32 * 0.03).collect();
+        for col_pitch in [1_u32, 2_u32] {
+            for &(pv, ph, sv, sh, ov, oh) in &[
+                (5_u32, 17_u32, 0.25_f64, 0.0625_f64, 0.0_f64, 0.0_f64),
+                (5_u32, 1_u32, 0.25_f64, 0.0_f64, -0.1_f64, 0.5_f64),
+            ] {
+                let reg = super::Region {
+                    top: 1,
+                    left: 2,
+                    bottom: h as u32 - 1,
+                    right: w as u32 - 1,
+                    plane: 0,
+                    planes: 1,
+                    row_pitch: 1,
+                    col_pitch,
+                };
+                let mut got: Vec<f32> = (0..w * h).map(|i| 500.0 + (i % 53) as f32).collect();
+                let mut exp = got.clone();
+                super::apply_gain_map(&mut got, w, h, 0, h, reg, pv, ph, sv, sh, ov, oh, 1, &gains);
+                for r in (reg.top as usize..reg.bottom as usize).step_by(reg.row_pitch as usize) {
+                    let (v0, v1, vw) =
+                        super::interpolate_index(r as f64 / h as f64, ov, sv, pv as usize);
+                    for c in (reg.left as usize..reg.right as usize).step_by(col_pitch as usize) {
+                        let (h0, h1, hw) =
+                            super::interpolate_index(c as f64 / w as f64, oh, sh, ph as usize);
+                        let tl = gains[v0 * ph as usize + h0];
+                        let tr = gains[v0 * ph as usize + h1];
+                        let bl = gains[v1 * ph as usize + h0];
+                        let br = gains[v1 * ph as usize + h1];
+                        let tg = tl + (tr - tl) * hw;
+                        let bg = bl + (br - bl) * hw;
+                        exp[r * w + c] *= tg + (bg - tg) * vw;
+                    }
+                }
+                for (i, (&a, &e)) in got.iter().zip(&exp).enumerate() {
+                    assert!(
+                        (a - e).abs() <= 1e-3,
+                        "gain_map mismatch pitch={col_pitch} ph={ph} at {i}: {a} vs {e}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,4 +1,6 @@
 use fornax_codec::{DecodeCompression, ICodecDecode};
+use fornax_large_alloc::zeroed_samples;
+use rayon::prelude::*;
 
 use crate::decoder::fujifilm::error::{invalid, unsupported};
 use crate::decoder::fujifilm::{ByteOrder, CodecError, DecodeRequest, FujiCfa, SampleBuffer};
@@ -69,12 +71,36 @@ pub fn decode_packed(
     if payload.len() < bytes {
         return Err(invalid("Fujifilm packed payload is truncated"));
     }
-    let mut samples = Vec::with_capacity(pixels);
-    for pair in payload[..bytes].as_chunks::<3>().0 {
-        samples.push(u16::from(pair[0]) | (u16::from(pair[1] & 0x0f) << 8));
-        samples.push((u16::from(pair[1]) >> 4) | (u16::from(pair[2]) << 4));
+    let mut samples = zeroed_samples::<u16>(pixels).map_err(|e| invalid(e.to_string()))?;
+    if pixels.is_multiple_of(2) {
+        samples
+            .par_chunks_mut(32_768)
+            .zip(payload[..bytes].par_chunks(49_152))
+            .for_each(|(dst, src)| {
+                for (dp, sp) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<3>().0)
+                {
+                    *dp = [
+                        u16::from(sp[0]) | (u16::from(sp[1] & 0x0f) << 8),
+                        (u16::from(sp[1]) >> 4) | (u16::from(sp[2]) << 4),
+                    ];
+                }
+            });
+    } else {
+        let mut idx = 0_usize;
+        for pair in payload[..bytes].as_chunks::<3>().0 {
+            samples[idx] = u16::from(pair[0]) | (u16::from(pair[1] & 0x0f) << 8);
+            samples[idx + 1] = (u16::from(pair[1]) >> 4) | (u16::from(pair[2]) << 4);
+            idx += 2;
+        }
+        if idx < pixels {
+            samples[idx] =
+                u16::from(payload[bytes - 2]) | (u16::from(payload[bytes - 1] & 0x0f) << 8);
+        }
     }
-    samples.truncate(pixels);
     SampleBuffer::from_u16(
         u32::try_from(request.width).map_err(|_| invalid("Fujifilm width exceeds u32"))?,
         u32::try_from(request.height).map_err(|_| invalid("Fujifilm height exceeds u32"))?,
@@ -107,7 +133,7 @@ pub fn decode_lossless(
     let params = Params::new(header)?;
     let block_sizes = parse_block_sizes(payload, header)?;
     let pixels = checked_pixels(request.width, request.height)?;
-    let mut output = vec![0_u16; pixels];
+    let mut blocks = Vec::with_capacity(block_sizes.len());
     let mut block_offset = block_table_offset(header);
     for (block_index, block_size) in block_sizes.into_iter().enumerate() {
         let block_end = block_offset
@@ -116,18 +142,11 @@ pub fn decode_lossless(
         let block = payload
             .get(block_offset..block_end)
             .ok_or_else(|| invalid("Fujifilm block is truncated"))?;
-        let mut reader = BitReader::new(block);
         let block_x = block_index
             .checked_mul(BLOCK_WIDTH)
             .ok_or_else(|| invalid("Fujifilm block x offset overflow"))?;
         let block_width = BLOCK_WIDTH.min(request.width - block_x);
-        let geometry = BlockGeometry {
-            cfa,
-            block_index,
-            block_width,
-            image_width: request.width,
-        };
-        decode_block(&mut reader, &params, header, &geometry, &mut output)?;
+        blocks.push((block_x, block_width, block));
         block_offset = block_end;
     }
     let trailing = payload.len().saturating_sub(block_offset);
@@ -136,6 +155,42 @@ pub fn decode_lossless(
             "Fujifilm lossless payload has {trailing} unexpected trailing bytes"
         )));
     }
+
+    let decoded_blocks: Vec<(usize, usize, Vec<u16>)> = blocks
+        .par_iter()
+        .map(|&(block_x, block_width, block_bytes)| {
+            let mut reader = BitReader::new(block_bytes);
+            let mut local_out = vec![0_u16; request.height * block_width];
+            let geometry = BlockGeometry {
+                cfa,
+                block_index: 0,
+                block_width,
+                image_width: block_width,
+            };
+            decode_block(&mut reader, &params, header, &geometry, &mut local_out)?;
+            Ok((block_x, block_width, local_out))
+        })
+        .collect::<Result<_, CodecError>>()?;
+
+    let mut output = zeroed_samples::<u16>(pixels).map_err(|e| invalid(e.to_string()))?;
+    let image_width = request.width;
+    const SCATTER_BAND_ROWS: usize = 64;
+    output
+        .par_chunks_mut(image_width * SCATTER_BAND_ROWS)
+        .enumerate()
+        .for_each(|(band_idx, band)| {
+            let start_row = band_idx * SCATTER_BAND_ROWS;
+            for (local_row, dst_row) in band.chunks_exact_mut(image_width).enumerate() {
+                let y = start_row + local_row;
+                for &(block_x, block_width, ref block_out) in &decoded_blocks {
+                    let src_start = y * block_width;
+                    dst_row[block_x..block_x + block_width]
+                        .copy_from_slice(&block_out[src_start..src_start + block_width]);
+                }
+            }
+        });
+    let _ = BLOCK_WIDTH;
+
     SampleBuffer::from_u16(
         u32::try_from(request.width).map_err(|_| invalid("Fujifilm width exceeds u32"))?,
         u32::try_from(request.height).map_err(|_| invalid("Fujifilm height exceeds u32"))?,
@@ -1135,23 +1190,47 @@ fn copy_lines(block: &Block, geometry: &BlockGeometry, block_line: usize, output
     let red = [R2, R3, R4];
     let green = [G2, G3, G4, G5, G6, G7];
     let blue = [B2, B3, B4];
-    for row in 0..BLOCK_ROWS {
-        let y = block_line * BLOCK_ROWS + row;
-        let x = geometry.block_index * BLOCK_WIDTH;
-        for pixel in 0..geometry.block_width {
-            let line = match geometry.cfa.color_at(row, pixel) {
-                0 => red[row >> 1],
-                1 => green[row],
-                2 => blue[row >> 1],
-                _ => continue,
-            };
-            let index = if matches!(geometry.cfa, FujiCfa::XTrans(_)) {
-                let thirds = pixel * 2 / 3;
-                ((thirds & 0x7fff_fffe) | ((pixel % 3) & 1)) + ((pixel % 3) >> 1)
-            } else {
-                pixel >> 1
-            };
-            output[y * geometry.image_width + x + pixel] = block.lines[line][1 + index];
+    let x = geometry.block_index * BLOCK_WIDTH;
+    match geometry.cfa {
+        FujiCfa::Bayer(_) => {
+            for row in 0..BLOCK_ROWS {
+                let y = block_line * BLOCK_ROWS + row;
+                let dst = &mut output[y * geometry.image_width + x..][..geometry.block_width];
+                let line_even = match geometry.cfa.color_at(row, 0) {
+                    0 => &block.lines[red[row >> 1]][1..],
+                    1 => &block.lines[green[row]][1..],
+                    _ => &block.lines[blue[row >> 1]][1..],
+                };
+                let line_odd = match geometry.cfa.color_at(row, 1) {
+                    0 => &block.lines[red[row >> 1]][1..],
+                    1 => &block.lines[green[row]][1..],
+                    _ => &block.lines[blue[row >> 1]][1..],
+                };
+                let pairs = dst.as_chunks_mut::<2>().0;
+                for (i, pair) in pairs.iter_mut().enumerate() {
+                    *pair = [line_even[i], line_odd[i]];
+                }
+                if geometry.block_width % 2 == 1 {
+                    let last = geometry.block_width - 1;
+                    dst[last] = line_even[last >> 1];
+                }
+            }
+        }
+        FujiCfa::XTrans(_) => {
+            for row in 0..BLOCK_ROWS {
+                let y = block_line * BLOCK_ROWS + row;
+                for pixel in 0..geometry.block_width {
+                    let line = match geometry.cfa.color_at(row, pixel) {
+                        0 => red[row >> 1],
+                        1 => green[row],
+                        2 => blue[row >> 1],
+                        _ => continue,
+                    };
+                    let thirds = pixel * 2 / 3;
+                    let index = ((thirds & 0x7fff_fffe) | ((pixel % 3) & 1)) + ((pixel % 3) >> 1);
+                    output[y * geometry.image_width + x + pixel] = block.lines[line][1 + index];
+                }
+            }
         }
     }
 }
@@ -1165,46 +1244,96 @@ struct BlockGeometry {
 
 struct BitReader<'a> {
     bytes: &'a [u8],
-    bit: usize,
+    pos: usize,
+    cache: u64,
+    bits: u32,
 }
 
 impl<'a> BitReader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self { Self { bytes, bit: 0 } }
-
-    fn read_bit(&mut self) -> Result<u32, CodecError> {
-        let byte = self
-            .bytes
-            .get(self.bit / 8)
-            .copied()
-            .ok_or_else(|| invalid("Fujifilm lossless bitstream is truncated"))?;
-        let value = u32::from((byte >> (7 - self.bit % 8)) & 1);
-        self.bit += 1;
-        Ok(value)
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            cache: 0,
+            bits: 0,
+        }
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        while self.bits <= 32 && self.pos + 4 <= self.bytes.len() {
+            let word = u32::from_be_bytes([
+                self.bytes[self.pos],
+                self.bytes[self.pos + 1],
+                self.bytes[self.pos + 2],
+                self.bytes[self.pos + 3],
+            ]);
+            self.cache |= u64::from(word) << (32 - self.bits);
+            self.pos += 4;
+            self.bits += 32;
+        }
+        while self.bits <= 56 && self.pos < self.bytes.len() {
+            self.cache |= u64::from(self.bytes[self.pos]) << (56 - self.bits);
+            self.pos += 1;
+            self.bits += 8;
+        }
+    }
+
+    #[inline(always)]
     fn read_i32(&mut self, bits: u32) -> Result<i32, CodecError> {
+        if bits == 0 {
+            return Ok(0);
+        }
         if bits > 31 {
             return Err(invalid("Fujifilm bit read exceeds 31 bits"));
         }
-        let mut value = 0_u32;
-        for _ in 0..bits {
-            value = (value << 1) | self.read_bit()?;
+        if self.bits < bits {
+            self.refill();
+            if self.bits < bits {
+                return Err(invalid("Fujifilm lossless bitstream is truncated"));
+            }
         }
-        Ok(value as i32)
+        let value = (self.cache >> (64 - bits)) as i32;
+        self.cache <<= bits;
+        self.bits -= bits;
+        Ok(value)
     }
 
+    #[inline(always)]
     fn zero_run(&mut self) -> Result<u32, CodecError> {
-        let mut count = 0;
+        let mut count = 0_u32;
         loop {
-            if self.read_bit()? == 1 {
+            if self.bits == 0 {
+                self.refill();
+                if self.bits == 0 {
+                    return Err(invalid("Fujifilm lossless bitstream is truncated"));
+                }
+            }
+            let lz = self.cache.leading_zeros();
+            if lz < self.bits {
+                count = count
+                    .checked_add(lz)
+                    .ok_or_else(|| invalid("Fujifilm zero run overflow"))?;
+                if count > 256 {
+                    return Err(invalid("Fujifilm zero run is unreasonably long"));
+                }
+                let consume = lz + 1;
+                if consume == 64 {
+                    self.cache = 0;
+                } else {
+                    self.cache <<= consume;
+                }
+                self.bits -= consume;
                 return Ok(count);
             }
             count = count
-                .checked_add(1)
+                .checked_add(self.bits)
                 .ok_or_else(|| invalid("Fujifilm zero run overflow"))?;
             if count > 256 {
                 return Err(invalid("Fujifilm zero run is unreasonably long"));
             }
+            self.cache = 0;
+            self.bits = 0;
         }
     }
 }
@@ -1274,5 +1403,118 @@ mod tests {
         let error = parse_header(&source).unwrap_err();
 
         assert!(error.to_string().contains("geometry"));
+    }
+
+    #[test]
+    fn bit_reader_matches_naive_bit_by_bit_reader() {
+        struct Naive<'a> {
+            bytes: &'a [u8],
+            bit: usize,
+        }
+        impl<'a> Naive<'a> {
+            fn bit(&mut self) -> Result<u32, crate::decoder::fujifilm::CodecError> {
+                let b = self
+                    .bytes
+                    .get(self.bit / 8)
+                    .copied()
+                    .ok_or_else(|| super::invalid("eof"))?;
+                let v = u32::from((b >> (7 - (self.bit % 8))) & 1);
+                self.bit += 1;
+                Ok(v)
+            }
+            fn read_i32(&mut self, bits: u32) -> Result<i32, crate::decoder::fujifilm::CodecError> {
+                let mut v = 0_u32;
+                for _ in 0..bits {
+                    v = (v << 1) | self.bit()?;
+                }
+                Ok(v as i32)
+            }
+            fn zero_run(&mut self) -> Result<u32, crate::decoder::fujifilm::CodecError> {
+                let mut c = 0_u32;
+                while self.bit()? == 0 {
+                    c += 1;
+                    if c > 256 {
+                        return Err(super::invalid("long"));
+                    }
+                }
+                Ok(c)
+            }
+        }
+
+        let mut stream = Vec::new();
+        for i in 0..64 {
+            stream.push(((i * 73 + 19) & 0xff) as u8);
+        }
+        // Include a 63-zero run (8 zero bytes except bit 63 = 1) to test lz ==
+        // 63 with bits == 64.
+        stream.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        stream.extend_from_slice(&[0xA5, 0x5A, 0xFF, 0x00, 0x7F]);
+
+        let mut fast = super::BitReader::new(&stream);
+        let mut slow = Naive {
+            bytes: &stream,
+            bit: 0,
+        };
+        for bits in [0_u32, 1, 3, 7, 13, 16, 24, 31, 5, 11, 29, 2, 17, 31] {
+            assert_eq!(fast.read_i32(bits).unwrap(), slow.read_i32(bits).unwrap());
+        }
+        for _ in 0..20 {
+            let f = fast.zero_run();
+            let s = slow.zero_run();
+            assert_eq!(f.is_ok(), s.is_ok());
+            if let (Ok(fv), Ok(sv)) = (f, s) {
+                assert_eq!(fv, sv);
+            }
+        }
+        // Long zero run > 256 errors
+        let long_zeros = vec![0_u8; 40];
+        assert!(super::BitReader::new(&long_zeros).zero_run().is_err());
+    }
+
+    #[test]
+    fn packed_12_matches_scalar_for_even_and_odd_pixels() {
+        use fornax_codec::{
+            ByteOrder, Chunk, DecodeRequest, ICodecDecode, Predictor, SampleFormat,
+        };
+        for &(w, h) in &[(10_usize, 4_usize), (7, 3)] {
+            let pixels = w * h;
+            let bytes = (pixels * 3).div_ceil(2);
+            let src: Vec<u8> = (0..bytes).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
+            let chunks = [Chunk {
+                offset: 0,
+                byte_count: src.len(),
+            }];
+            let req = DecodeRequest {
+                source: &src,
+                width: w,
+                height: h,
+                chunk_width: w,
+                chunk_height: h,
+                chunks: &chunks,
+                bits_per_sample: 12,
+                sample_format: SampleFormat::Integer,
+                byte_order: ByteOrder::Little,
+                predictor: Predictor::None,
+            };
+            let decoded = super::FujiCodec::Packed {
+                bits: 12,
+                byte_order: ByteOrder::Little,
+            }
+            .decode(&req)
+            .unwrap();
+            let mut expected = Vec::with_capacity(pixels);
+            for pair in src.as_chunks::<3>().0 {
+                expected.push(u16::from(pair[0]) | (u16::from(pair[1] & 0x0f) << 8));
+                expected.push((u16::from(pair[1]) >> 4) | (u16::from(pair[2]) << 4));
+            }
+            if pixels % 2 == 1 {
+                expected.push(u16::from(src[bytes - 2]) | (u16::from(src[bytes - 1] & 0x0f) << 8));
+            }
+            expected.truncate(pixels);
+            let super::SampleBuffer::U16(img) = decoded else {
+                panic!("expected U16 sample buffer");
+            };
+            assert_eq!(img.into_raw(), expected);
+        }
     }
 }

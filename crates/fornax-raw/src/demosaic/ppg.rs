@@ -7,8 +7,9 @@
 //! differences inside a 1-pixel border.
 
 use generic_num::num;
+use rayon::prelude::*;
 
-use super::protocol::{IDemosaicPlan, render_row_streaming, render_row_streaming_mapped};
+use super::protocol::{IDemosaicPlan, validate_rgb_dst_len};
 use crate::error::DemosaicError;
 use crate::{BayerChannel, BayerPattern, MonoImage, RawFloat};
 
@@ -31,13 +32,28 @@ impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for PpgPlan<'_, T> {
         dst: &mut [T],
         post: impl Fn(&mut [T]) + Sync,
     ) -> Result<(), DemosaicError> {
-        render_row_streaming(
-            self.width,
-            self.height,
-            dst,
-            |y0, out| self.fill_rows(y0, out),
-            post,
-        )
+        validate_rgb_dst_len(self.width, self.height, dst.len())?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let threads = rayon::current_num_threads();
+        let rows_per_task = (self.height as usize / (threads * 4)).clamp(8, 128);
+        let width = self.width as usize;
+        let row_stride = width * 3;
+
+        dst.par_chunks_mut(row_stride * rows_per_task)
+            .enumerate()
+            .for_each_init(
+                || vec![T::zero(); (rows_per_task + 2) * width],
+                |green_strip, (i, chunk)| {
+                    let y0 = i * rows_per_task;
+                    self.fill_rows_with_strip(y0, chunk, green_strip);
+                    for row in chunk.chunks_exact_mut(row_stride) {
+                        post(row);
+                    }
+                },
+            );
+        Ok(())
     }
 
     fn render_into_mapped<Out: Send>(
@@ -45,13 +61,37 @@ impl<T: RawFloat + Send + Sync> IDemosaicPlan<T> for PpgPlan<'_, T> {
         dst: &mut [Out],
         write_segment: impl Fn(&mut [T], &mut [Out]) + Sync,
     ) -> Result<(), DemosaicError> {
-        render_row_streaming_mapped(
-            self.width,
-            self.height,
-            dst,
-            |y0, out| self.fill_rows(y0, out),
-            write_segment,
-        )
+        validate_rgb_dst_len(self.width, self.height, dst.len())?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let threads = rayon::current_num_threads();
+        let rows_per_task = (self.height as usize / (threads * 4)).clamp(8, 128);
+        let width = self.width as usize;
+        let row_stride = width * 3;
+
+        dst.par_chunks_mut(row_stride * rows_per_task)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        vec![T::zero(); (rows_per_task + 2) * width],
+                        vec![T::zero(); row_stride * rows_per_task],
+                    )
+                },
+                |(green_strip, scratch), (i, dst_chunk)| {
+                    let y0 = i * rows_per_task;
+                    let buf = &mut scratch[..dst_chunk.len()];
+                    self.fill_rows_with_strip(y0, buf, green_strip);
+                    for (src_row, dst_row) in buf
+                        .chunks_exact_mut(row_stride)
+                        .zip(dst_chunk.chunks_exact_mut(row_stride))
+                    {
+                        write_segment(src_row, dst_row);
+                    }
+                },
+            );
+        Ok(())
     }
 }
 
@@ -77,7 +117,19 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         self.fill_row_slice(y, x_start, x_end, gx_start, gw, gy_start, &green_strip, out);
     }
 
+    #[cfg(test)]
     fn fill_rows(&self, y0: usize, out: &mut [T]) {
+        let width = self.width as usize;
+        let row_stride = width * 3;
+        let chunk_rows = out.len() / row_stride;
+        if chunk_rows == 0 {
+            return;
+        }
+        let mut green_strip = vec![T::zero(); (chunk_rows + 2) * width];
+        self.fill_rows_with_strip(y0, out, &mut green_strip);
+    }
+
+    fn fill_rows_with_strip(&self, y0: usize, out: &mut [T], green_strip: &mut [T]) {
         let width = self.width as usize;
         let height = self.height as usize;
         let row_stride = width * 3;
@@ -90,16 +142,50 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         // cardinal/diagonal chroma interpolation never recomputes `green_at`.
         let g_y_start = y0.saturating_sub(1);
         let g_y_end = (y0 + chunk_rows + 1).min(height);
-        let mut green_strip = vec![T::zero(); (g_y_end - g_y_start) * width];
         for y in g_y_start..g_y_end {
             let row_offset = (y - g_y_start) * width;
-            for x in 0..width {
-                green_strip[row_offset + x] = self.green_at(x as u32, y as u32);
-            }
+            self.fill_green_row(y, &mut green_strip[row_offset..row_offset + width]);
         }
 
         for (dy, row) in out.chunks_exact_mut(row_stride).enumerate() {
-            self.fill_row_slice(y0 + dy, 0, width, 0, width, g_y_start, &green_strip, row);
+            self.fill_row_slice(y0 + dy, 0, width, 0, width, g_y_start, green_strip, row);
+        }
+    }
+
+    fn fill_green_row(&self, y: usize, green_row: &mut [T]) {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if y < 3 || y + 3 >= height || width < 7 {
+            for (x, slot) in green_row.iter_mut().enumerate() {
+                *slot = self.green_at(x as u32, y as u32);
+            }
+            return;
+        }
+
+        for (x, slot) in green_row.iter_mut().enumerate().take(3) {
+            *slot = self.green_at(x as u32, y as u32);
+        }
+
+        let lane3_is_green = self.pattern.channel_at(3, y as u32).is_green();
+        let mut x = 3;
+        if let (Some(raw_f32), Some(g_f32)) = (
+            crate::simd::try_cast_slice::<T, f32>(self.raw),
+            crate::simd::try_cast_slice_mut::<T, f32>(green_row),
+        ) {
+            x = ppg_simd::fill_green_interior_f32(raw_f32, width, y, lane3_is_green, g_f32);
+        } else if let (Some(raw_f64), Some(g_f64)) = (
+            crate::simd::try_cast_slice::<T, f64>(self.raw),
+            crate::simd::try_cast_slice_mut::<T, f64>(green_row),
+        ) {
+            x = ppg_simd::fill_green_interior_f64(raw_f64, width, y, lane3_is_green, g_f64);
+        }
+
+        while x < width - 3 {
+            green_row[x] = self.green_at(x as u32, y as u32);
+            x += 1;
+        }
+        for (x, slot) in green_row.iter_mut().enumerate().take(width).skip(width - 3) {
+            *slot = self.green_at(x as u32, y as u32);
         }
     }
 
@@ -108,16 +194,92 @@ impl<T: RawFloat + Send + Sync> PpgPlan<'_, T> {
         &self,
         y: usize,
         x_start: usize,
-        _x_end: usize,
+        x_end: usize,
         g_x_start: usize,
         g_stride: usize,
         g_y_start: usize,
         green_strip: &[T],
         out: &mut [T],
     ) {
+        let width = self.width as usize;
+        let height = self.height as usize;
         let yu = y as u32;
-        for (dx, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+
+        let interior_start = x_start.max(1);
+        let interior_end = x_end.min(width - 1);
+        let mut simd_done_end = interior_start;
+
+        if y > 0 && y + 1 < height && interior_end > interior_start + 3 {
+            let row_is_r_row = matches!(
+                self.pattern.channel_at(0, yu),
+                BayerChannel::R | BayerChannel::GRedRow
+            );
+            let lane0_is_rb = !self
+                .pattern
+                .channel_at(interior_start as u32, yu)
+                .is_green();
+            let g_off = (y - g_y_start) * g_stride + (interior_start - 1 - g_x_start);
+            let g_prev = &green_strip[g_off - g_stride..];
+            let g_cur = &green_strip[g_off..];
+            let g_next = &green_strip[g_off + g_stride..];
+            let out_off = (interior_start - x_start) * 3;
+            let interior_len = interior_end - interior_start;
+
+            if let (Some(raw_f32), Some(gp_f32), Some(gc_f32), Some(gn_f32), Some(out_f32)) = (
+                crate::simd::try_cast_slice::<T, f32>(self.raw),
+                crate::simd::try_cast_slice::<T, f32>(g_prev),
+                crate::simd::try_cast_slice::<T, f32>(g_cur),
+                crate::simd::try_cast_slice::<T, f32>(g_next),
+                crate::simd::try_cast_slice_mut::<T, f32>(&mut out[out_off..]),
+            ) {
+                let raw_prev = &raw_f32[(y - 1) * width + interior_start - 1..];
+                let raw_cur = &raw_f32[y * width + interior_start - 1..];
+                let raw_next = &raw_f32[(y + 1) * width + interior_start - 1..];
+                simd_done_end = interior_start
+                    + ppg_simd::fill_chroma_interior_f32(
+                        raw_prev,
+                        raw_cur,
+                        raw_next,
+                        gp_f32,
+                        gc_f32,
+                        gn_f32,
+                        interior_len,
+                        row_is_r_row,
+                        lane0_is_rb,
+                        out_f32,
+                    );
+            } else if let (Some(raw_f64), Some(gp_f64), Some(gc_f64), Some(gn_f64), Some(out_f64)) = (
+                crate::simd::try_cast_slice::<T, f64>(self.raw),
+                crate::simd::try_cast_slice::<T, f64>(g_prev),
+                crate::simd::try_cast_slice::<T, f64>(g_cur),
+                crate::simd::try_cast_slice::<T, f64>(g_next),
+                crate::simd::try_cast_slice_mut::<T, f64>(&mut out[out_off..]),
+            ) {
+                let raw_prev = &raw_f64[(y - 1) * width + interior_start - 1..];
+                let raw_cur = &raw_f64[y * width + interior_start - 1..];
+                let raw_next = &raw_f64[(y + 1) * width + interior_start - 1..];
+                simd_done_end = interior_start
+                    + ppg_simd::fill_chroma_interior_f64(
+                        raw_prev,
+                        raw_cur,
+                        raw_next,
+                        gp_f64,
+                        gc_f64,
+                        gn_f64,
+                        interior_len,
+                        row_is_r_row,
+                        lane0_is_rb,
+                        out_f64,
+                    );
+            }
+        }
+
+        let chunks = out.as_chunks_mut::<3>().0;
+        for (dx, pixel) in chunks.iter_mut().enumerate() {
             let x = x_start + dx;
+            if x >= interior_start && x < simd_done_end {
+                continue;
+            }
             let xu = x as u32;
             let green = self.green_from_strip(green_strip, g_x_start, g_stride, g_y_start, xu, yu);
             let sensor = self.pattern.channel_at(xu, yu);
@@ -382,6 +544,390 @@ impl DemosaicPpg {
             height: bayer.height(),
             pattern,
         })
+    }
+}
+
+mod ppg_simd {
+    use fearless_simd::{Level, Select, Simd, SimdBase, dispatch};
+
+    #[inline(always)]
+    fn fill_green_interior_f32_impl<S: Simd>(
+        simd: S,
+        raw: &[f32],
+        width: usize,
+        y: usize,
+        lane3_is_green: bool,
+        green_row: &mut [f32],
+    ) -> usize {
+        let n = S::f32s::LEN;
+        if width < n + 6 {
+            return 3;
+        }
+        let two = S::f32s::splat(simd, 2.0);
+        let three = S::f32s::splat(simd, 3.0);
+        let quarter = S::f32s::splat(simd, 0.25);
+
+        let even_vals = [
+            1.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+        ];
+        let mask_even =
+            S::f32s::from_slice(simd, &even_vals[..n]).simd_gt(S::f32s::splat(simd, 0.5));
+        let is_green_mask = if lane3_is_green {
+            mask_even
+        } else {
+            !mask_even
+        };
+
+        let r_m3 = &raw[(y - 3) * width..];
+        let r_m2 = &raw[(y - 2) * width..];
+        let r_m1 = &raw[(y - 1) * width..];
+        let r_0 = &raw[y * width..];
+        let r_p1 = &raw[(y + 1) * width..];
+        let r_p2 = &raw[(y + 2) * width..];
+        let r_p3 = &raw[(y + 3) * width..];
+
+        let mut x = 3;
+        while x + n <= width - 3 {
+            let center = S::f32s::from_slice(simd, &r_0[x..x + n]);
+            let west = S::f32s::from_slice(simd, &r_0[x - 1..x - 1 + n]);
+            let east = S::f32s::from_slice(simd, &r_0[x + 1..x + 1 + n]);
+            let west2 = S::f32s::from_slice(simd, &r_0[x - 2..x - 2 + n]);
+            let east2 = S::f32s::from_slice(simd, &r_0[x + 2..x + 2 + n]);
+            let west3 = S::f32s::from_slice(simd, &r_0[x - 3..x - 3 + n]);
+            let east3 = S::f32s::from_slice(simd, &r_0[x + 3..x + 3 + n]);
+
+            let north = S::f32s::from_slice(simd, &r_m1[x..x + n]);
+            let south = S::f32s::from_slice(simd, &r_p1[x..x + n]);
+            let north2 = S::f32s::from_slice(simd, &r_m2[x..x + n]);
+            let south2 = S::f32s::from_slice(simd, &r_p2[x..x + n]);
+            let north3 = S::f32s::from_slice(simd, &r_m3[x..x + n]);
+            let south3 = S::f32s::from_slice(simd, &r_p3[x..x + n]);
+
+            let h_guess = (west + center + east) * two - east2 - west2;
+            let h_diff = ((west2 - center).abs() + (east2 - center).abs() + (west - east).abs())
+                * three
+                + ((east3 - east).abs() + (west3 - west).abs()) * two;
+            let v_guess = (north + center + south) * two - south2 - north2;
+            let v_diff =
+                ((north2 - center).abs() + (south2 - center).abs() + (north - south).abs()) * three
+                    + ((south3 - south).abs() + (north3 - north).abs()) * two;
+
+            let use_v = h_diff.simd_gt(v_diff);
+            let guess = use_v.select(v_guess, h_guess);
+            let first = use_v.select(north, west);
+            let second = use_v.select(south, east);
+            let new_g = (guess * quarter)
+                .max(first.min(second))
+                .min(first.max(second));
+            is_green_mask
+                .select(center, new_g)
+                .store_slice(&mut green_row[x..x + n]);
+            x += n;
+        }
+        x
+    }
+
+    #[inline(always)]
+    fn fill_green_interior_f64_impl<S: Simd>(
+        simd: S,
+        raw: &[f64],
+        width: usize,
+        y: usize,
+        lane3_is_green: bool,
+        green_row: &mut [f64],
+    ) -> usize {
+        let n = S::f64s::LEN;
+        if width < n + 6 {
+            return 3;
+        }
+        let two = S::f64s::splat(simd, 2.0);
+        let three = S::f64s::splat(simd, 3.0);
+        let quarter = S::f64s::splat(simd, 0.25);
+
+        let even_vals = [1.0_f64, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let mask_even =
+            S::f64s::from_slice(simd, &even_vals[..n]).simd_gt(S::f64s::splat(simd, 0.5));
+        let is_green_mask = if lane3_is_green {
+            mask_even
+        } else {
+            !mask_even
+        };
+
+        let r_m3 = &raw[(y - 3) * width..];
+        let r_m2 = &raw[(y - 2) * width..];
+        let r_m1 = &raw[(y - 1) * width..];
+        let r_0 = &raw[y * width..];
+        let r_p1 = &raw[(y + 1) * width..];
+        let r_p2 = &raw[(y + 2) * width..];
+        let r_p3 = &raw[(y + 3) * width..];
+
+        let mut x = 3;
+        while x + n <= width - 3 {
+            let center = S::f64s::from_slice(simd, &r_0[x..x + n]);
+            let west = S::f64s::from_slice(simd, &r_0[x - 1..x - 1 + n]);
+            let east = S::f64s::from_slice(simd, &r_0[x + 1..x + 1 + n]);
+            let west2 = S::f64s::from_slice(simd, &r_0[x - 2..x - 2 + n]);
+            let east2 = S::f64s::from_slice(simd, &r_0[x + 2..x + 2 + n]);
+            let west3 = S::f64s::from_slice(simd, &r_0[x - 3..x - 3 + n]);
+            let east3 = S::f64s::from_slice(simd, &r_0[x + 3..x + 3 + n]);
+
+            let north = S::f64s::from_slice(simd, &r_m1[x..x + n]);
+            let south = S::f64s::from_slice(simd, &r_p1[x..x + n]);
+            let north2 = S::f64s::from_slice(simd, &r_m2[x..x + n]);
+            let south2 = S::f64s::from_slice(simd, &r_p2[x..x + n]);
+            let north3 = S::f64s::from_slice(simd, &r_m3[x..x + n]);
+            let south3 = S::f64s::from_slice(simd, &r_p3[x..x + n]);
+
+            let h_guess = (west + center + east) * two - east2 - west2;
+            let h_diff = ((west2 - center).abs() + (east2 - center).abs() + (west - east).abs())
+                * three
+                + ((east3 - east).abs() + (west3 - west).abs()) * two;
+            let v_guess = (north + center + south) * two - south2 - north2;
+            let v_diff =
+                ((north2 - center).abs() + (south2 - center).abs() + (north - south).abs()) * three
+                    + ((south3 - south).abs() + (north3 - north).abs()) * two;
+
+            let use_v = h_diff.simd_gt(v_diff);
+            let guess = use_v.select(v_guess, h_guess);
+            let first = use_v.select(north, west);
+            let second = use_v.select(south, east);
+            let new_g = (guess * quarter)
+                .max(first.min(second))
+                .min(first.max(second));
+            is_green_mask
+                .select(center, new_g)
+                .store_slice(&mut green_row[x..x + n]);
+            x += n;
+        }
+        x
+    }
+
+    pub(super) fn fill_green_interior_f32(
+        raw: &[f32],
+        width: usize,
+        y: usize,
+        lane3_is_green: bool,
+        green_row: &mut [f32],
+    ) -> usize {
+        dispatch!(Level::new(), simd => fill_green_interior_f32_impl(simd, raw, width, y, lane3_is_green, green_row))
+    }
+
+    pub(super) fn fill_green_interior_f64(
+        raw: &[f64],
+        width: usize,
+        y: usize,
+        lane3_is_green: bool,
+        green_row: &mut [f64],
+    ) -> usize {
+        dispatch!(Level::new(), simd => fill_green_interior_f64_impl(simd, raw, width, y, lane3_is_green, green_row))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_chroma_interior_f32_impl<S: Simd>(
+        simd: S,
+        raw_prev: &[f32],
+        raw_cur: &[f32],
+        raw_next: &[f32],
+        g_prev: &[f32],
+        g_cur: &[f32],
+        g_next: &[f32],
+        len: usize,
+        row_is_r_row: bool,
+        lane0_is_rb: bool,
+        out: &mut [f32],
+    ) -> usize {
+        let n = S::f32s::LEN;
+        if len < n {
+            return 0;
+        }
+        let half = S::f32s::splat(simd, 0.5);
+        let two = S::f32s::splat(simd, 2.0);
+        let even_vals = [
+            1.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+        ];
+        let mask_even =
+            S::f32s::from_slice(simd, &even_vals[..n]).simd_gt(S::f32s::splat(simd, 0.5));
+        let is_rb = if lane0_is_rb { mask_even } else { !mask_even };
+
+        let mut r_buf = [0.0_f32; 16];
+        let mut g_buf = [0.0_f32; 16];
+        let mut b_buf = [0.0_f32; 16];
+
+        let mut k = 0;
+        while k + n <= len {
+            let raw_l = S::f32s::from_slice(simd, &raw_cur[k..k + n]);
+            let raw_c = S::f32s::from_slice(simd, &raw_cur[k + 1..k + 1 + n]);
+            let raw_r = S::f32s::from_slice(simd, &raw_cur[k + 2..k + 2 + n]);
+            let raw_t = S::f32s::from_slice(simd, &raw_prev[k + 1..k + 1 + n]);
+            let raw_b = S::f32s::from_slice(simd, &raw_next[k + 1..k + 1 + n]);
+            let nw = S::f32s::from_slice(simd, &raw_prev[k..k + n]);
+            let ne = S::f32s::from_slice(simd, &raw_prev[k + 2..k + 2 + n]);
+            let sw = S::f32s::from_slice(simd, &raw_next[k..k + n]);
+            let se = S::f32s::from_slice(simd, &raw_next[k + 2..k + 2 + n]);
+
+            let g_l = S::f32s::from_slice(simd, &g_cur[k..k + n]);
+            let g_c = S::f32s::from_slice(simd, &g_cur[k + 1..k + 1 + n]);
+            let g_r = S::f32s::from_slice(simd, &g_cur[k + 2..k + 2 + n]);
+            let g_t = S::f32s::from_slice(simd, &g_prev[k + 1..k + 1 + n]);
+            let g_b = S::f32s::from_slice(simd, &g_next[k + 1..k + 1 + n]);
+            let g_nw = S::f32s::from_slice(simd, &g_prev[k..k + n]);
+            let g_ne = S::f32s::from_slice(simd, &g_prev[k + 2..k + 2 + n]);
+            let g_sw = S::f32s::from_slice(simd, &g_next[k..k + n]);
+            let g_se = S::f32s::from_slice(simd, &g_next[k + 2..k + 2 + n]);
+
+            let g2 = g_c * two;
+            let h_opp = (raw_l + raw_r + g2 - g_l - g_r) * half;
+            let v_opp = (raw_t + raw_b + g2 - g_t - g_b) * half;
+
+            let ne_diff = (ne - sw).abs() + (g_ne - g_c).abs() + (g_c - g_sw).abs();
+            let nw_diff = (nw - se).abs() + (g_nw - g_c).abs() + (g_c - g_se).abs();
+            let ne_guess = ne + sw + g2 - g_ne - g_sw;
+            let nw_guess = nw + se + g2 - g_nw - g_se;
+            let diag_guess = ne_diff.simd_gt(nw_diff).select(
+                nw_guess,
+                ne_diff
+                    .simd_lt(nw_diff)
+                    .select(ne_guess, (ne_guess + nw_guess) * half),
+            ) * half;
+
+            let (r, b) = if row_is_r_row {
+                (is_rb.select(raw_c, h_opp), is_rb.select(diag_guess, v_opp))
+            } else {
+                (is_rb.select(diag_guess, v_opp), is_rb.select(raw_c, h_opp))
+            };
+
+            r.store_slice(&mut r_buf[..n]);
+            g_c.store_slice(&mut g_buf[..n]);
+            b.store_slice(&mut b_buf[..n]);
+            let out_slice = &mut out[k * 3..(k + n) * 3];
+            for (i, px) in out_slice.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *px = [r_buf[i], g_buf[i], b_buf[i]];
+            }
+            k += n;
+        }
+        k
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_chroma_interior_f64_impl<S: Simd>(
+        simd: S,
+        raw_prev: &[f64],
+        raw_cur: &[f64],
+        raw_next: &[f64],
+        g_prev: &[f64],
+        g_cur: &[f64],
+        g_next: &[f64],
+        len: usize,
+        row_is_r_row: bool,
+        lane0_is_rb: bool,
+        out: &mut [f64],
+    ) -> usize {
+        let n = S::f64s::LEN;
+        if len < n {
+            return 0;
+        }
+        let half = S::f64s::splat(simd, 0.5);
+        let two = S::f64s::splat(simd, 2.0);
+        let even_vals = [1.0_f64, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let mask_even =
+            S::f64s::from_slice(simd, &even_vals[..n]).simd_gt(S::f64s::splat(simd, 0.5));
+        let is_rb = if lane0_is_rb { mask_even } else { !mask_even };
+
+        let mut r_buf = [0.0_f64; 8];
+        let mut g_buf = [0.0_f64; 8];
+        let mut b_buf = [0.0_f64; 8];
+
+        let mut k = 0;
+        while k + n <= len {
+            let raw_l = S::f64s::from_slice(simd, &raw_cur[k..k + n]);
+            let raw_c = S::f64s::from_slice(simd, &raw_cur[k + 1..k + 1 + n]);
+            let raw_r = S::f64s::from_slice(simd, &raw_cur[k + 2..k + 2 + n]);
+            let raw_t = S::f64s::from_slice(simd, &raw_prev[k + 1..k + 1 + n]);
+            let raw_b = S::f64s::from_slice(simd, &raw_next[k + 1..k + 1 + n]);
+            let nw = S::f64s::from_slice(simd, &raw_prev[k..k + n]);
+            let ne = S::f64s::from_slice(simd, &raw_prev[k + 2..k + 2 + n]);
+            let sw = S::f64s::from_slice(simd, &raw_next[k..k + n]);
+            let se = S::f64s::from_slice(simd, &raw_next[k + 2..k + 2 + n]);
+
+            let g_l = S::f64s::from_slice(simd, &g_cur[k..k + n]);
+            let g_c = S::f64s::from_slice(simd, &g_cur[k + 1..k + 1 + n]);
+            let g_r = S::f64s::from_slice(simd, &g_cur[k + 2..k + 2 + n]);
+            let g_t = S::f64s::from_slice(simd, &g_prev[k + 1..k + 1 + n]);
+            let g_b = S::f64s::from_slice(simd, &g_next[k + 1..k + 1 + n]);
+            let g_nw = S::f64s::from_slice(simd, &g_prev[k..k + n]);
+            let g_ne = S::f64s::from_slice(simd, &g_prev[k + 2..k + 2 + n]);
+            let g_sw = S::f64s::from_slice(simd, &g_next[k..k + n]);
+            let g_se = S::f64s::from_slice(simd, &g_next[k + 2..k + 2 + n]);
+
+            let g2 = g_c * two;
+            let h_opp = (raw_l + raw_r + g2 - g_l - g_r) * half;
+            let v_opp = (raw_t + raw_b + g2 - g_t - g_b) * half;
+
+            let ne_diff = (ne - sw).abs() + (g_ne - g_c).abs() + (g_c - g_sw).abs();
+            let nw_diff = (nw - se).abs() + (g_nw - g_c).abs() + (g_c - g_se).abs();
+            let ne_guess = ne + sw + g2 - g_ne - g_sw;
+            let nw_guess = nw + se + g2 - g_nw - g_se;
+            let diag_guess = ne_diff.simd_gt(nw_diff).select(
+                nw_guess,
+                ne_diff
+                    .simd_lt(nw_diff)
+                    .select(ne_guess, (ne_guess + nw_guess) * half),
+            ) * half;
+
+            let (r, b) = if row_is_r_row {
+                (is_rb.select(raw_c, h_opp), is_rb.select(diag_guess, v_opp))
+            } else {
+                (is_rb.select(diag_guess, v_opp), is_rb.select(raw_c, h_opp))
+            };
+
+            r.store_slice(&mut r_buf[..n]);
+            g_c.store_slice(&mut g_buf[..n]);
+            b.store_slice(&mut b_buf[..n]);
+            let out_slice = &mut out[k * 3..(k + n) * 3];
+            for (i, px) in out_slice.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *px = [r_buf[i], g_buf[i], b_buf[i]];
+            }
+            k += n;
+        }
+        k
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_chroma_interior_f32(
+        raw_prev: &[f32],
+        raw_cur: &[f32],
+        raw_next: &[f32],
+        g_prev: &[f32],
+        g_cur: &[f32],
+        g_next: &[f32],
+        len: usize,
+        row_is_r_row: bool,
+        lane0_is_rb: bool,
+        out: &mut [f32],
+    ) -> usize {
+        dispatch!(Level::new(), simd => fill_chroma_interior_f32_impl(
+            simd, raw_prev, raw_cur, raw_next, g_prev, g_cur, g_next, len, row_is_r_row, lane0_is_rb, out
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_chroma_interior_f64(
+        raw_prev: &[f64],
+        raw_cur: &[f64],
+        raw_next: &[f64],
+        g_prev: &[f64],
+        g_cur: &[f64],
+        g_next: &[f64],
+        len: usize,
+        row_is_r_row: bool,
+        lane0_is_rb: bool,
+        out: &mut [f64],
+    ) -> usize {
+        dispatch!(Level::new(), simd => fill_chroma_interior_f64_impl(
+            simd, raw_prev, raw_cur, raw_next, g_prev, g_cur, g_next, len, row_is_r_row, lane0_is_rb, out
+        ))
     }
 }
 

@@ -50,6 +50,7 @@ mod predictor;
 mod request;
 mod sample_buffer;
 mod samples;
+mod simd;
 
 #[cfg(feature = "deflate")]
 mod deflate;

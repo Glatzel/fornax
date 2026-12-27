@@ -7,8 +7,10 @@ use std::path::Path;
 use fornax_codec::{CodecError, SampleBufferError};
 use fornax_core::{MonoImage, MultiPlaneImage, RgbImage, RgbaImage, UvImage};
 use mischief_api::IDiagnosis;
+use rayon::prelude::*;
 
 use crate::raster::{RasterError, TiffCompressionError};
+use crate::simd::TiffSimdSample;
 use crate::writer::{TiffWriteOptions, TiffWriter};
 use crate::{TiffError, TiffSource};
 
@@ -249,7 +251,7 @@ pub(crate) fn deinterleave_planes<T>(
     interleaved: &[T],
 ) -> Result<MultiPlaneImage<T>, TiffIoError>
 where
-    T: image::Primitive,
+    T: TiffSimdSample,
 {
     let pixel_count = usize::try_from(width)
         .ok()
@@ -258,14 +260,58 @@ where
             w.checked_mul(h)
         })
         .ok_or_else(|| TiffIoError::Invalid("pixel count overflow".into()))?;
-    let mut planes = (0..samples_per_pixel)
-        .map(|_| Vec::with_capacity(pixel_count))
-        .collect::<Vec<_>>();
-    for pixel in interleaved.chunks_exact(samples_per_pixel) {
-        for (plane, &sample) in planes.iter_mut().zip(pixel) {
-            plane.push(sample);
-        }
+    if samples_per_pixel == 0 {
+        return Ok(Vec::new());
     }
+    const CHUNK_PIXELS: usize = 65_536;
+    let planes = match samples_per_pixel {
+        1 => vec![interleaved[..pixel_count].to_vec()],
+        2 => {
+            let mut p0 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p1 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            p0.par_chunks_mut(CHUNK_PIXELS)
+                .zip(p1.par_chunks_mut(CHUNK_PIXELS))
+                .zip(interleaved[..pixel_count * 2].par_chunks(CHUNK_PIXELS * 2))
+                .for_each(|((d0, d1), src)| T::deinterleave_2(src, d0, d1));
+            vec![p0, p1]
+        }
+        3 => {
+            let mut p0 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p1 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p2 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            p0.par_chunks_mut(CHUNK_PIXELS)
+                .zip(p1.par_chunks_mut(CHUNK_PIXELS))
+                .zip(p2.par_chunks_mut(CHUNK_PIXELS))
+                .zip(interleaved[..pixel_count * 3].par_chunks(CHUNK_PIXELS * 3))
+                .for_each(|(((d0, d1), d2), src)| T::deinterleave_3(src, d0, d1, d2));
+            vec![p0, p1, p2]
+        }
+        4 => {
+            let mut p0 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p1 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p2 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            let mut p3 = vec![T::DEFAULT_MIN_VALUE; pixel_count];
+            p0.par_chunks_mut(CHUNK_PIXELS)
+                .zip(p1.par_chunks_mut(CHUNK_PIXELS))
+                .zip(p2.par_chunks_mut(CHUNK_PIXELS))
+                .zip(p3.par_chunks_mut(CHUNK_PIXELS))
+                .zip(interleaved[..pixel_count * 4].par_chunks(CHUNK_PIXELS * 4))
+                .for_each(|((((d0, d1), d2), d3), src)| T::deinterleave_4(src, d0, d1, d2, d3));
+            vec![p0, p1, p2, p3]
+        }
+        _ => {
+            let mut planes = vec![vec![T::DEFAULT_MIN_VALUE; pixel_count]; samples_per_pixel];
+            for (idx, pixel) in interleaved[..pixel_count * samples_per_pixel]
+                .chunks_exact(samples_per_pixel)
+                .enumerate()
+            {
+                for (plane, &sample) in planes.iter_mut().zip(pixel) {
+                    plane[idx] = sample;
+                }
+            }
+            planes
+        }
+    };
     planes
         .into_iter()
         .map(|raw| {
@@ -277,14 +323,53 @@ where
 
 pub(crate) fn interleave_planes<T>(planes: &[MonoImage<T>]) -> Vec<T>
 where
-    T: image::Primitive,
+    T: TiffSimdSample,
 {
-    let pixel_count = planes.first().map_or(0, |p| p.as_raw().len());
-    let mut interleaved = Vec::with_capacity(pixel_count * planes.len());
-    for idx in 0..pixel_count {
-        for plane in planes {
-            interleaved.push(plane.as_raw()[idx]);
+    let Some(first) = planes.first() else {
+        return Vec::new();
+    };
+    let pixel_count = first.as_raw().len();
+    const CHUNK_PIXELS: usize = 65_536;
+    match planes.len() {
+        1 => planes[0].as_raw().clone(),
+        2 => {
+            let mut interleaved = vec![T::DEFAULT_MIN_VALUE; pixel_count * 2];
+            interleaved
+                .par_chunks_mut(CHUNK_PIXELS * 2)
+                .zip(planes[0].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[1].as_raw().par_chunks(CHUNK_PIXELS))
+                .for_each(|((dst, s0), s1)| T::interleave_2(s0, s1, dst));
+            interleaved
+        }
+        3 => {
+            let mut interleaved = vec![T::DEFAULT_MIN_VALUE; pixel_count * 3];
+            interleaved
+                .par_chunks_mut(CHUNK_PIXELS * 3)
+                .zip(planes[0].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[1].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[2].as_raw().par_chunks(CHUNK_PIXELS))
+                .for_each(|(((dst, s0), s1), s2)| T::interleave_3(s0, s1, s2, dst));
+            interleaved
+        }
+        4 => {
+            let mut interleaved = vec![T::DEFAULT_MIN_VALUE; pixel_count * 4];
+            interleaved
+                .par_chunks_mut(CHUNK_PIXELS * 4)
+                .zip(planes[0].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[1].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[2].as_raw().par_chunks(CHUNK_PIXELS))
+                .zip(planes[3].as_raw().par_chunks(CHUNK_PIXELS))
+                .for_each(|((((dst, s0), s1), s2), s3)| T::interleave_4(s0, s1, s2, s3, dst));
+            interleaved
+        }
+        n => {
+            let mut interleaved = vec![T::DEFAULT_MIN_VALUE; pixel_count * n];
+            for (idx, dst) in interleaved.chunks_exact_mut(n).enumerate() {
+                for (plane, slot) in planes.iter().zip(dst) {
+                    *slot = plane.as_raw()[idx];
+                }
+            }
+            interleaved
         }
     }
-    interleaved
 }

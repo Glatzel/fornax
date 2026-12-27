@@ -178,6 +178,7 @@ struct Workspace<T: RawFloat> {
     green_curvature: Vec<[T; 2]>,
     nyquist: Vec<u8>,
     nyquist_refined: Vec<u8>,
+    rx: Vec<usize>,
 }
 
 impl<T: RawFloat> Default for Workspace<T> {
@@ -214,6 +215,7 @@ impl<T: RawFloat> Default for Workspace<T> {
             green_curvature: Vec::new(),
             nyquist: Vec::new(),
             nyquist_refined: Vec::new(),
+            rx: Vec::new(),
         }
     }
 }
@@ -223,19 +225,19 @@ impl<T: RawFloat> Workspace<T> {
         self.tile_stride = tile_width;
         let len = tile_height * tile_width;
         let zero = num!(0.0);
-        reset_vec(&mut self.cfa, len, zero);
+        ensure_len(&mut self.cfa, len, zero);
         reset_vec(&mut self.green, len, zero);
         reset_vec(&mut self.red_blue_interpolated, len, zero);
-        reset_vec(&mut self.vertical_difference, len, zero);
-        reset_vec(&mut self.horizontal_difference, len, zero);
-        reset_vec(&mut self.vertical_alternative, len, zero);
-        reset_vec(&mut self.horizontal_alternative, len, zero);
-        reset_vec(&mut self.vertical_green_delta, len, zero);
-        reset_vec(&mut self.horizontal_green_delta, len, zero);
-        reset_vec(&mut self.gradient_squared_sum, len, zero);
+        ensure_len(&mut self.vertical_difference, len, zero);
+        ensure_len(&mut self.horizontal_difference, len, zero);
+        ensure_len(&mut self.vertical_alternative, len, zero);
+        ensure_len(&mut self.horizontal_alternative, len, zero);
+        ensure_len(&mut self.vertical_green_delta, len, zero);
+        ensure_len(&mut self.horizontal_green_delta, len, zero);
+        ensure_len(&mut self.gradient_squared_sum, len, zero);
         reset_vec(&mut self.difference_squared, len, zero);
-        reset_vec(&mut self.vertical_weights, len, zero);
-        reset_vec(&mut self.horizontal_weights, len, zero);
+        ensure_len(&mut self.vertical_weights, len, zero);
+        ensure_len(&mut self.horizontal_weights, len, zero);
         reset_vec(&mut self.horizontal_vertical_weight, len, zero);
         reset_vec(&mut self.green_minus_red, len, zero);
         reset_vec(&mut self.green_minus_blue, len, zero);
@@ -246,11 +248,18 @@ impl<T: RawFloat> Workspace<T> {
         reset_vec(&mut self.red_blue_plus, len, zero);
         reset_vec(&mut self.red_blue_minus, len, zero);
         reset_vec(&mut self.plus_minus_weight, len, zero);
-        reset_vec(&mut self.nyquist_test, len, zero);
-        reset_vec(&mut self.weight_scratch, len, zero);
+        ensure_len(&mut self.nyquist_test, len, zero);
+        ensure_len(&mut self.weight_scratch, len, zero);
         reset_vec(&mut self.green_curvature, len, [zero; 2]);
         reset_vec(&mut self.nyquist, len, 0_u8);
         reset_vec(&mut self.nyquist_refined, len, 0_u8);
+        ensure_len(&mut self.rx, tile_width, 0_usize);
+    }
+}
+
+fn ensure_len<V: Copy>(buf: &mut Vec<V>, len: usize, value: V) {
+    if buf.len() < len {
+        buf.resize(len, value);
     }
 }
 
@@ -366,18 +375,22 @@ fn process_tile<T, Out>(
 
     let ts = workspace.tile_stride;
     let inv_scale = num!(1.0) / scale;
+    for (tc, rx_slot) in workspace.rx.iter_mut().enumerate().take(tile_width) {
+        let gx = col_start as isize + tc as isize - BORDER as isize;
+        *rx_slot = reflect_index(gx, width);
+    }
     let mut all_zero = true;
     for tr in 0..tile_height {
         let gy = row_start as isize + tr as isize - BORDER as isize;
         let sy = reflect_index(gy, height);
-        for tc in 0..tile_width {
-            let gx = col_start as isize + tc as isize - BORDER as isize;
-            let sx = reflect_index(gx, width);
-            let sample = input[sy * width + sx];
+        let row_in = &input[sy * width..];
+        let row_cfa = &mut workspace.cfa[tr * ts..tr * ts + tile_width];
+        for (dst_s, &sx) in row_cfa.iter_mut().zip(&workspace.rx[..tile_width]) {
+            let sample = row_in[sx];
             if sample != num!(0.0) {
                 all_zero = false;
             }
-            workspace.cfa[tr * ts + tc] = sample * inv_scale;
+            *dst_s = sample * inv_scale;
         }
     }
 
@@ -446,6 +459,15 @@ where
     T: RawFloat,
 {
     let ts = workspace.tile_stride;
+    if let (Some(cfa), Some(hw), Some(vw), Some(gss)) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.cfa),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.horizontal_weights),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.vertical_weights),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.gradient_squared_sum),
+    ) {
+        amaze_simd::calculate_gradients_f32(cfa, hw, vw, gss, ts, tile_height, tile_width);
+        return;
+    }
     for rr in 1..tile_height - 1 {
         for cc in 1..tile_width - 1 {
             let index = rr * ts + cc;
@@ -467,6 +489,44 @@ fn interpolate_differences<T>(
     T: RawFloat,
 {
     let ts = workspace.tile_stride;
+    if let (
+        Some(cfa),
+        Some(hw),
+        Some(vw),
+        Some(vd),
+        Some(hd),
+        Some(va),
+        Some(ha),
+        Some(vgd),
+        Some(hgd),
+    ) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.cfa),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_weights),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_weights),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.vertical_difference),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.horizontal_difference),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.vertical_alternative),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.horizontal_alternative),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.vertical_green_delta),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.horizontal_green_delta),
+    ) {
+        amaze_simd::interpolate_differences_f32(
+            cfa,
+            hw,
+            vw,
+            vd,
+            hd,
+            va,
+            ha,
+            vgd,
+            hgd,
+            ts,
+            tile_height,
+            tile_width,
+            pattern,
+        );
+        return;
+    }
     for rr in 3..tile_height - 3 {
         for cc in 3..tile_width - 3 {
             let index = rr * ts + cc;
@@ -563,22 +623,30 @@ fn select_color_differences<T>(
     let ts = workspace.tile_stride;
     let len = tile_height * tile_width;
 
-    workspace.weight_scratch[..len].copy_from_slice(&workspace.horizontal_difference[..len]);
-    for rr in 5..tile_height - 5 {
-        for cc in 5..tile_width - 5 {
-            let index = rr * ts + cc;
-            let horizontal_variance = three_tap_variance(
-                workspace.horizontal_difference[index - 2],
-                workspace.horizontal_difference[index],
-                workspace.horizontal_difference[index + 2],
-            );
-            let horizontal_alternative_variance = three_tap_variance(
-                workspace.horizontal_alternative[index - 2],
-                workspace.horizontal_alternative[index],
-                workspace.horizontal_alternative[index + 2],
-            );
-            if horizontal_alternative_variance < horizontal_variance {
-                workspace.weight_scratch[index] = workspace.horizontal_alternative[index];
+    if let (Some(hd), Some(ha), Some(ws)) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_difference),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_alternative),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.weight_scratch),
+    ) {
+        amaze_simd::select_h_diff_f32(hd, ha, ws, ts, tile_height, tile_width, len);
+    } else {
+        workspace.weight_scratch[..len].copy_from_slice(&workspace.horizontal_difference[..len]);
+        for rr in 5..tile_height - 5 {
+            for cc in 5..tile_width - 5 {
+                let index = rr * ts + cc;
+                let horizontal_variance = three_tap_variance(
+                    workspace.horizontal_difference[index - 2],
+                    workspace.horizontal_difference[index],
+                    workspace.horizontal_difference[index + 2],
+                );
+                let horizontal_alternative_variance = three_tap_variance(
+                    workspace.horizontal_alternative[index - 2],
+                    workspace.horizontal_alternative[index],
+                    workspace.horizontal_alternative[index + 2],
+                );
+                if horizontal_alternative_variance < horizontal_variance {
+                    workspace.weight_scratch[index] = workspace.horizontal_alternative[index];
+                }
             }
         }
     }
@@ -587,22 +655,30 @@ fn select_color_differences<T>(
         &mut workspace.weight_scratch,
     );
 
-    workspace.weight_scratch[..len].copy_from_slice(&workspace.vertical_difference[..len]);
-    for rr in 5..tile_height - 5 {
-        for cc in 5..tile_width - 5 {
-            let index = rr * ts + cc;
-            let vertical_variance = three_tap_variance(
-                workspace.vertical_difference[index - 2 * ts],
-                workspace.vertical_difference[index],
-                workspace.vertical_difference[index + 2 * ts],
-            );
-            let vertical_alternative_variance = three_tap_variance(
-                workspace.vertical_alternative[index - 2 * ts],
-                workspace.vertical_alternative[index],
-                workspace.vertical_alternative[index + 2 * ts],
-            );
-            if vertical_alternative_variance < vertical_variance {
-                workspace.weight_scratch[index] = workspace.vertical_alternative[index];
+    if let (Some(vd), Some(va), Some(ws)) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_difference),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_alternative),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.weight_scratch),
+    ) {
+        amaze_simd::select_v_diff_f32(vd, va, ws, ts, tile_height, tile_width, len);
+    } else {
+        workspace.weight_scratch[..len].copy_from_slice(&workspace.vertical_difference[..len]);
+        for rr in 5..tile_height - 5 {
+            for cc in 5..tile_width - 5 {
+                let index = rr * ts + cc;
+                let vertical_variance = three_tap_variance(
+                    workspace.vertical_difference[index - 2 * ts],
+                    workspace.vertical_difference[index],
+                    workspace.vertical_difference[index + 2 * ts],
+                );
+                let vertical_alternative_variance = three_tap_variance(
+                    workspace.vertical_alternative[index - 2 * ts],
+                    workspace.vertical_alternative[index],
+                    workspace.vertical_alternative[index + 2 * ts],
+                );
+                if vertical_alternative_variance < vertical_variance {
+                    workspace.weight_scratch[index] = workspace.vertical_alternative[index];
+                }
             }
         }
     }
@@ -673,6 +749,7 @@ where
     mul_exponent(neighbor) / denom
 }
 
+#[inline(always)]
 fn interpolate<T>(weight: T, first: T, second: T) -> T
 where
     T: RawFloat,
@@ -680,6 +757,7 @@ where
     weight * (first - second) + second
 }
 
+#[inline(always)]
 fn half<T>(value: T) -> T
 where
     T: RawFloat,
@@ -687,6 +765,7 @@ where
     value * num!(0.5)
 }
 
+#[inline(always)]
 fn div_exponent<T>(value: T, exponent: i32) -> T
 where
     T: RawFloat,
@@ -695,6 +774,7 @@ where
     value * num!(factor)
 }
 
+#[inline(always)]
 fn mul_exponent<T>(value: T) -> T
 where
     T: RawFloat,
@@ -702,6 +782,7 @@ where
     value * num!(2.0)
 }
 
+#[inline(always)]
 fn ulim<T>(value: T, left: T, right: T) -> T
 where
     T: RawFloat,
@@ -717,6 +798,7 @@ where
     }
 }
 
+#[inline(always)]
 fn square<T>(value: T) -> T
 where
     T: RawFloat,
@@ -748,6 +830,30 @@ fn calculate_horizontal_vertical_weights<T>(
     T: RawFloat,
 {
     let ts = workspace.tile_stride;
+    if let (Some(vd), Some(hd), Some(vw), Some(hw), Some(vgd), Some(hgd), Some(hvw)) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_difference),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_difference),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_weights),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_weights),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.vertical_green_delta),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.horizontal_green_delta),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.horizontal_vertical_weight),
+    ) {
+        amaze_simd::calc_hv_weights_f32(
+            vd,
+            hd,
+            vw,
+            hw,
+            vgd,
+            hgd,
+            hvw,
+            ts,
+            tile_height,
+            tile_width,
+            pattern,
+        );
+        return;
+    }
     for rr in 6..tile_height - 6 {
         let start = 6 + (channel(pattern, 2, rr as u32) & 1);
         for cc in (start..tile_width - 6).step_by(2) {
@@ -862,61 +968,69 @@ where
     let m2 = 2 * ts + 2;
     let p1 = 1_isize - ts as isize;
     let p2 = 2_isize - 2 * ts as isize;
-    for rr in 6..tile_height - 6 {
-        let start = 6 + (channel(pattern, 2, rr as u32) & 1);
-        for cc in (start..tile_width - 6).step_by(2) {
-            let index = rr * ts + cc;
-            let index_p1 = offset(index, p1);
-            let index_p2 = offset(index, p2);
-            let index_m1 = offset(index, -p1);
-            let index_m2 = offset(index, -p2);
-            workspace.nyquist_test[index] = num!(GAUSS_ODD[0])
-                * workspace.difference_squared[index]
-                + num!(GAUSS_ODD[1])
-                    * (workspace.difference_squared[index - m1]
-                        + workspace.difference_squared[index_p1]
-                        + workspace.difference_squared[index_m1]
-                        + workspace.difference_squared[index + m1])
-                + num!(GAUSS_ODD[2])
-                    * (workspace.difference_squared[index - 2 * ts]
-                        + workspace.difference_squared[index - 2]
-                        + workspace.difference_squared[index + 2]
-                        + workspace.difference_squared[index + 2 * ts])
-                + num!(GAUSS_ODD[3])
-                    * (workspace.difference_squared[index - m2]
-                        + workspace.difference_squared[index_p2]
-                        + workspace.difference_squared[index_m2]
-                        + workspace.difference_squared[index + m2])
-                - (num!(GAUSS_GRADIENT[0]) * workspace.gradient_squared_sum[index]
-                    + num!(GAUSS_GRADIENT[1])
-                        * (workspace.gradient_squared_sum[index - ts]
-                            + workspace.gradient_squared_sum[index + 1]
-                            + workspace.gradient_squared_sum[index - 1]
-                            + workspace.gradient_squared_sum[index + ts])
-                    + num!(GAUSS_GRADIENT[2])
-                        * (workspace.gradient_squared_sum[index - m1]
-                            + workspace.gradient_squared_sum[index_p1]
-                            + workspace.gradient_squared_sum[index_m1]
-                            + workspace.gradient_squared_sum[index + m1])
-                    + num!(GAUSS_GRADIENT[3])
-                        * (workspace.gradient_squared_sum[index - 2 * ts]
-                            + workspace.gradient_squared_sum[index - 2]
-                            + workspace.gradient_squared_sum[index + 2]
-                            + workspace.gradient_squared_sum[index + 2 * ts])
-                    + num!(GAUSS_GRADIENT[4])
-                        * (workspace.gradient_squared_sum[index - 2 * ts - 1]
-                            + workspace.gradient_squared_sum[index - 2 * ts + 1]
-                            + workspace.gradient_squared_sum[index - ts - 2]
-                            + workspace.gradient_squared_sum[index - ts + 2]
-                            + workspace.gradient_squared_sum[index + ts - 2]
-                            + workspace.gradient_squared_sum[index + ts + 2]
-                            + workspace.gradient_squared_sum[index + 2 * ts - 1]
-                            + workspace.gradient_squared_sum[index + 2 * ts + 1])
-                    + num!(GAUSS_GRADIENT[5])
-                        * (workspace.gradient_squared_sum[index - m2]
-                            + workspace.gradient_squared_sum[index_p2]
-                            + workspace.gradient_squared_sum[index_m2]
-                            + workspace.gradient_squared_sum[index + m2]));
+    if let (Some(ds), Some(gss), Some(nt)) = (
+        crate::simd::try_cast_slice::<T, f32>(&workspace.difference_squared),
+        crate::simd::try_cast_slice::<T, f32>(&workspace.gradient_squared_sum),
+        crate::simd::try_cast_slice_mut::<T, f32>(&mut workspace.nyquist_test),
+    ) {
+        amaze_simd::detect_nyquist_test_f32(ds, gss, nt, ts, tile_height, tile_width);
+    } else {
+        for rr in 6..tile_height - 6 {
+            let start = 6 + (channel(pattern, 2, rr as u32) & 1);
+            for cc in (start..tile_width - 6).step_by(2) {
+                let index = rr * ts + cc;
+                let index_p1 = offset(index, p1);
+                let index_p2 = offset(index, p2);
+                let index_m1 = offset(index, -p1);
+                let index_m2 = offset(index, -p2);
+                workspace.nyquist_test[index] = num!(GAUSS_ODD[0])
+                    * workspace.difference_squared[index]
+                    + num!(GAUSS_ODD[1])
+                        * (workspace.difference_squared[index - m1]
+                            + workspace.difference_squared[index_p1]
+                            + workspace.difference_squared[index_m1]
+                            + workspace.difference_squared[index + m1])
+                    + num!(GAUSS_ODD[2])
+                        * (workspace.difference_squared[index - 2 * ts]
+                            + workspace.difference_squared[index - 2]
+                            + workspace.difference_squared[index + 2]
+                            + workspace.difference_squared[index + 2 * ts])
+                    + num!(GAUSS_ODD[3])
+                        * (workspace.difference_squared[index - m2]
+                            + workspace.difference_squared[index_p2]
+                            + workspace.difference_squared[index_m2]
+                            + workspace.difference_squared[index + m2])
+                    - (num!(GAUSS_GRADIENT[0]) * workspace.gradient_squared_sum[index]
+                        + num!(GAUSS_GRADIENT[1])
+                            * (workspace.gradient_squared_sum[index - ts]
+                                + workspace.gradient_squared_sum[index + 1]
+                                + workspace.gradient_squared_sum[index - 1]
+                                + workspace.gradient_squared_sum[index + ts])
+                        + num!(GAUSS_GRADIENT[2])
+                            * (workspace.gradient_squared_sum[index - m1]
+                                + workspace.gradient_squared_sum[index_p1]
+                                + workspace.gradient_squared_sum[index_m1]
+                                + workspace.gradient_squared_sum[index + m1])
+                        + num!(GAUSS_GRADIENT[3])
+                            * (workspace.gradient_squared_sum[index - 2 * ts]
+                                + workspace.gradient_squared_sum[index - 2]
+                                + workspace.gradient_squared_sum[index + 2]
+                                + workspace.gradient_squared_sum[index + 2 * ts])
+                        + num!(GAUSS_GRADIENT[4])
+                            * (workspace.gradient_squared_sum[index - 2 * ts - 1]
+                                + workspace.gradient_squared_sum[index - 2 * ts + 1]
+                                + workspace.gradient_squared_sum[index - ts - 2]
+                                + workspace.gradient_squared_sum[index - ts + 2]
+                                + workspace.gradient_squared_sum[index + ts - 2]
+                                + workspace.gradient_squared_sum[index + ts + 2]
+                                + workspace.gradient_squared_sum[index + 2 * ts - 1]
+                                + workspace.gradient_squared_sum[index + 2 * ts + 1])
+                        + num!(GAUSS_GRADIENT[5])
+                            * (workspace.gradient_squared_sum[index - m2]
+                                + workspace.gradient_squared_sum[index_p2]
+                                + workspace.gradient_squared_sum[index_m2]
+                                + workspace.gradient_squared_sum[index + m2]));
+            }
         }
     }
 
@@ -1710,6 +1824,792 @@ where
     T: RawFloat,
 {
     first / (first + second)
+}
+
+mod amaze_simd {
+    use fearless_simd::{Level, Select, Simd, SimdBase, dispatch};
+
+    use super::{
+        ADAPTIVE_RATIO_MAX, ADAPTIVE_RATIO_MIN, EPS, EPS_SQUARED, GAUSS_GRADIENT, GAUSS_ODD,
+        is_green,
+    };
+    use crate::BayerPattern;
+
+    #[inline(always)]
+    fn calculate_gradients_f32_impl<S: Simd>(
+        simd: S,
+        cfa: &[f32],
+        hw: &mut [f32],
+        vw: &mut [f32],
+        gss: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        let n = S::f32s::LEN;
+        let eps_s = EPS as f32;
+        let eps = S::f32s::splat(simd, eps_s);
+        for rr in 1..tile_height - 1 {
+            let base = rr * ts;
+            let cc_end = tile_width - 1;
+            let mut cc = 1;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let delh = (S::f32s::from_slice(simd, &cfa[idx + 1..idx + 1 + n])
+                    - S::f32s::from_slice(simd, &cfa[idx - 1..idx - 1 + n]))
+                .abs();
+                let delv = (S::f32s::from_slice(simd, &cfa[idx + ts..idx + ts + n])
+                    - S::f32s::from_slice(simd, &cfa[idx - ts..idx - ts + n]))
+                .abs();
+                (eps + delh).store_slice(&mut hw[idx..idx + n]);
+                (eps + delv).store_slice(&mut vw[idx..idx + n]);
+                (delh * delh + delv * delv).store_slice(&mut gss[idx..idx + n]);
+                cc += n;
+            }
+            while cc < cc_end {
+                let idx = base + cc;
+                let delh = (cfa[idx + 1] - cfa[idx - 1]).abs();
+                let delv = (cfa[idx + ts] - cfa[idx - ts]).abs();
+                hw[idx] = eps_s + delh;
+                vw[idx] = eps_s + delv;
+                gss[idx] = delh * delh + delv * delv;
+                cc += 1;
+            }
+        }
+    }
+
+    pub(super) fn calculate_gradients_f32(
+        cfa: &[f32],
+        hw: &mut [f32],
+        vw: &mut [f32],
+        gss: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        dispatch!(Level::new(), simd => calculate_gradients_f32_impl(simd, cfa, hw, vw, gss, ts, tile_height, tile_width));
+    }
+
+    #[inline(always)]
+    fn color_ratio_vec<S: Simd>(
+        center: S::f32s,
+        neighbor: S::f32s,
+        neighbor_weight: S::f32s,
+        two_away: S::f32s,
+        center_weight: S::f32s,
+        eps: S::f32s,
+        zero: S::f32s,
+    ) -> S::f32s {
+        let same_sign = (center.simd_gt(zero) & two_away.simd_gt(zero))
+            | (center.simd_lt(zero) & two_away.simd_lt(zero));
+        let denom = neighbor_weight * center + center_weight * two_away;
+        let ok = same_sign & denom.abs().simd_gt(eps) & (denom * neighbor).simd_gt(zero);
+        let r = neighbor * (neighbor_weight + center_weight) / denom;
+        ok.select(r, zero)
+    }
+
+    #[inline(always)]
+    fn adaptive_green_vec<S: Simd>(
+        center: S::f32s,
+        ratio: S::f32s,
+        additive: S::f32s,
+        rmin: S::f32s,
+        rmax: S::f32s,
+    ) -> S::f32s {
+        let ok = ratio.simd_gt(rmin) & ratio.simd_lt(rmax);
+        ok.select(center * ratio, additive)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn interpolate_differences_f32_impl<S: Simd>(
+        simd: S,
+        cfa: &[f32],
+        hw: &[f32],
+        vw: &[f32],
+        vd: &mut [f32],
+        hd: &mut [f32],
+        va: &mut [f32],
+        ha: &mut [f32],
+        vgd: &mut [f32],
+        hgd: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        pattern: BayerPattern,
+    ) {
+        let n = S::f32s::LEN;
+        let eps_s = EPS as f32;
+        let eps = S::f32s::splat(simd, eps_s);
+        let zero = S::f32s::splat(simd, 0.0);
+        let half = S::f32s::splat(simd, 0.5);
+        let rmin = S::f32s::splat(simd, ADAPTIVE_RATIO_MIN as f32);
+        let rmax = S::f32s::splat(simd, ADAPTIVE_RATIO_MAX as f32);
+        let sign_even_pos = S::f32s::from_slice(
+            simd,
+            &[
+                1.0_f32, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+                1.0, -1.0,
+            ][..n],
+        );
+        let sign_even_neg = -sign_even_pos;
+
+        for rr in 3..tile_height - 3 {
+            let base = rr * ts;
+            let sign = if is_green(pattern, 3, rr) {
+                sign_even_pos
+            } else {
+                sign_even_neg
+            };
+            let cc_end = tile_width - 3;
+            let mut cc = 3;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let c0 = S::f32s::from_slice(simd, &cfa[idx..idx + n]);
+                let up = S::f32s::from_slice(simd, &cfa[idx - ts..idx - ts + n]);
+                let dn = S::f32s::from_slice(simd, &cfa[idx + ts..idx + ts + n]);
+                let lf = S::f32s::from_slice(simd, &cfa[idx - 1..idx - 1 + n]);
+                let rt = S::f32s::from_slice(simd, &cfa[idx + 1..idx + 1 + n]);
+                let u2 = S::f32s::from_slice(simd, &cfa[idx - 2 * ts..idx - 2 * ts + n]);
+                let d2 = S::f32s::from_slice(simd, &cfa[idx + 2 * ts..idx + 2 * ts + n]);
+                let l2 = S::f32s::from_slice(simd, &cfa[idx - 2..idx - 2 + n]);
+                let r2 = S::f32s::from_slice(simd, &cfa[idx + 2..idx + 2 + n]);
+
+                let vwc = S::f32s::from_slice(simd, &vw[idx..idx + n]);
+                let hwc = S::f32s::from_slice(simd, &hw[idx..idx + n]);
+
+                let ru = color_ratio_vec::<S>(
+                    c0,
+                    up,
+                    S::f32s::from_slice(simd, &vw[idx - 2 * ts..idx - 2 * ts + n]),
+                    u2,
+                    vwc,
+                    eps,
+                    zero,
+                );
+                let rd = color_ratio_vec::<S>(
+                    c0,
+                    dn,
+                    S::f32s::from_slice(simd, &vw[idx + 2 * ts..idx + 2 * ts + n]),
+                    d2,
+                    vwc,
+                    eps,
+                    zero,
+                );
+                let rl = color_ratio_vec::<S>(
+                    c0,
+                    lf,
+                    S::f32s::from_slice(simd, &hw[idx - 2..idx - 2 + n]),
+                    l2,
+                    hwc,
+                    eps,
+                    zero,
+                );
+                let rr_w = color_ratio_vec::<S>(
+                    c0,
+                    rt,
+                    S::f32s::from_slice(simd, &hw[idx + 2..idx + 2 + n]),
+                    r2,
+                    hwc,
+                    eps,
+                    zero,
+                );
+
+                let u_ha = up + (c0 - u2) * half;
+                let d_ha = dn + (c0 - d2) * half;
+                let l_ha = lf + (c0 - l2) * half;
+                let r_ha = rt + (c0 - r2) * half;
+
+                let u_ad = adaptive_green_vec::<S>(c0, ru, u_ha, rmin, rmax);
+                let d_ad = adaptive_green_vec::<S>(c0, rd, d_ha, rmin, rmax);
+                let l_ad = adaptive_green_vec::<S>(c0, rl, l_ha, rmin, rmax);
+                let r_ad = adaptive_green_vec::<S>(c0, rr_w, r_ha, rmin, rmax);
+
+                let hw_l = S::f32s::from_slice(simd, &hw[idx - 1..idx - 1 + n]);
+                let hw_r = S::f32s::from_slice(simd, &hw[idx + 1..idx + 1 + n]);
+                let h_wt = hw_l / (hw_l + hw_r);
+                let vw_u = S::f32s::from_slice(simd, &vw[idx - ts..idx - ts + n]);
+                let vw_d = S::f32s::from_slice(simd, &vw[idx + ts..idx + ts + n]);
+                let v_wt = vw_u / (vw_u + vw_d);
+
+                let v_ha = v_wt * (d_ha - u_ha) + u_ha;
+                let h_ha = h_wt * (r_ha - l_ha) + l_ha;
+                let v_ad = v_wt * (d_ad - u_ad) + u_ad;
+                let h_ad = h_wt * (r_ad - l_ad) + l_ad;
+
+                ((c0 - v_ad) * sign).store_slice(&mut vd[idx..idx + n]);
+                ((c0 - h_ad) * sign).store_slice(&mut hd[idx..idx + n]);
+                ((c0 - v_ha) * sign).store_slice(&mut va[idx..idx + n]);
+                ((c0 - h_ha) * sign).store_slice(&mut ha[idx..idx + n]);
+
+                let v_d1 = u_ha - d_ha;
+                let v_d2 = u_ad - d_ad;
+                (v_d1 * v_d1)
+                    .min(v_d2 * v_d2)
+                    .store_slice(&mut vgd[idx..idx + n]);
+                let h_d1 = l_ha - r_ha;
+                let h_d2 = l_ad - r_ad;
+                (h_d1 * h_d1)
+                    .min(h_d2 * h_d2)
+                    .store_slice(&mut hgd[idx..idx + n]);
+                cc += n;
+            }
+            while cc < cc_end {
+                let idx = base + cc;
+                let center = cfa[idx];
+                let up = cfa[idx - ts];
+                let down = cfa[idx + ts];
+                let left = cfa[idx - 1];
+                let right = cfa[idx + 1];
+                let ru = super::color_ratio(
+                    center,
+                    up,
+                    vw[idx - 2 * ts],
+                    cfa[idx - 2 * ts],
+                    vw[idx],
+                    eps_s,
+                );
+                let rd = super::color_ratio(
+                    center,
+                    down,
+                    vw[idx + 2 * ts],
+                    cfa[idx + 2 * ts],
+                    vw[idx],
+                    eps_s,
+                );
+                let rl =
+                    super::color_ratio(center, left, hw[idx - 2], cfa[idx - 2], hw[idx], eps_s);
+                let rr_s =
+                    super::color_ratio(center, right, hw[idx + 2], cfa[idx + 2], hw[idx], eps_s);
+                let u_ha = up + (center - cfa[idx - 2 * ts]) * 0.5;
+                let d_ha = down + (center - cfa[idx + 2 * ts]) * 0.5;
+                let l_ha = left + (center - cfa[idx - 2]) * 0.5;
+                let r_ha = right + (center - cfa[idx + 2]) * 0.5;
+                let u_ad = super::adaptive_green(center, ru, u_ha);
+                let d_ad = super::adaptive_green(center, rd, d_ha);
+                let l_ad = super::adaptive_green(center, rl, l_ha);
+                let r_ad = super::adaptive_green(center, rr_s, r_ha);
+                let h_wt = hw[idx - 1] / (hw[idx - 1] + hw[idx + 1]);
+                let v_wt = vw[idx - ts] / (vw[idx - ts] + vw[idx + ts]);
+                let v_ha = v_wt * (d_ha - u_ha) + u_ha;
+                let h_ha = h_wt * (r_ha - l_ha) + l_ha;
+                let v_ad = v_wt * (d_ad - u_ad) + u_ad;
+                let h_ad = h_wt * (r_ad - l_ad) + l_ad;
+                if is_green(pattern, cc, rr) {
+                    vd[idx] = center - v_ad;
+                    hd[idx] = center - h_ad;
+                    va[idx] = center - v_ha;
+                    ha[idx] = center - h_ha;
+                } else {
+                    vd[idx] = v_ad - center;
+                    hd[idx] = h_ad - center;
+                    va[idx] = v_ha - center;
+                    ha[idx] = h_ha - center;
+                }
+                vgd[idx] = (u_ha - d_ha).powi(2).min((u_ad - d_ad).powi(2));
+                hgd[idx] = (l_ha - r_ha).powi(2).min((l_ad - r_ad).powi(2));
+                cc += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn interpolate_differences_f32(
+        cfa: &[f32],
+        hw: &[f32],
+        vw: &[f32],
+        vd: &mut [f32],
+        hd: &mut [f32],
+        va: &mut [f32],
+        ha: &mut [f32],
+        vgd: &mut [f32],
+        hgd: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        pattern: BayerPattern,
+    ) {
+        dispatch!(Level::new(), simd => interpolate_differences_f32_impl(
+            simd, cfa, hw, vw, vd, hd, va, ha, vgd, hgd, ts, tile_height, tile_width, pattern
+        ));
+    }
+
+    #[inline(always)]
+    fn three_tap_var_vec<S: Simd>(
+        prev: S::f32s,
+        curr: S::f32s,
+        next: S::f32s,
+        three: S::f32s,
+    ) -> S::f32s {
+        let sum = prev + curr + next;
+        three * (prev * prev + curr * curr + next * next) - sum * sum
+    }
+
+    #[inline(always)]
+    fn select_h_diff_f32_impl<S: Simd>(
+        simd: S,
+        hd: &[f32],
+        ha: &[f32],
+        ws: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        let n = S::f32s::LEN;
+        let three = S::f32s::splat(simd, 3.0);
+        for rr in 5..tile_height - 5 {
+            let base = rr * ts;
+            let cc_end = tile_width - 5;
+            let mut cc = 5;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let hc = S::f32s::from_slice(simd, &hd[idx..idx + n]);
+                let hv = three_tap_var_vec::<S>(
+                    S::f32s::from_slice(simd, &hd[idx - 2..idx - 2 + n]),
+                    hc,
+                    S::f32s::from_slice(simd, &hd[idx + 2..idx + 2 + n]),
+                    three,
+                );
+                let ac = S::f32s::from_slice(simd, &ha[idx..idx + n]);
+                let av = three_tap_var_vec::<S>(
+                    S::f32s::from_slice(simd, &ha[idx - 2..idx - 2 + n]),
+                    ac,
+                    S::f32s::from_slice(simd, &ha[idx + 2..idx + 2 + n]),
+                    three,
+                );
+                av.simd_lt(hv)
+                    .select(ac, hc)
+                    .store_slice(&mut ws[idx..idx + n]);
+                cc += n;
+            }
+            while cc < cc_end {
+                let idx = base + cc;
+                let hv = super::three_tap_variance(hd[idx - 2], hd[idx], hd[idx + 2]);
+                let av = super::three_tap_variance(ha[idx - 2], ha[idx], ha[idx + 2]);
+                if av < hv {
+                    ws[idx] = ha[idx];
+                }
+                cc += 1;
+            }
+        }
+    }
+
+    pub(super) fn select_h_diff_f32(
+        hd: &[f32],
+        ha: &[f32],
+        ws: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        len: usize,
+    ) {
+        ws[..len].copy_from_slice(&hd[..len]);
+        dispatch!(Level::new(), simd => select_h_diff_f32_impl(simd, hd, ha, ws, ts, tile_height, tile_width));
+    }
+
+    #[inline(always)]
+    fn select_v_diff_f32_impl<S: Simd>(
+        simd: S,
+        vd: &[f32],
+        va: &[f32],
+        ws: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        let n = S::f32s::LEN;
+        let three = S::f32s::splat(simd, 3.0);
+        for rr in 5..tile_height - 5 {
+            let base = rr * ts;
+            let cc_end = tile_width - 5;
+            let mut cc = 5;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let vc = S::f32s::from_slice(simd, &vd[idx..idx + n]);
+                let vv = three_tap_var_vec::<S>(
+                    S::f32s::from_slice(simd, &vd[idx - 2 * ts..idx - 2 * ts + n]),
+                    vc,
+                    S::f32s::from_slice(simd, &vd[idx + 2 * ts..idx + 2 * ts + n]),
+                    three,
+                );
+                let ac = S::f32s::from_slice(simd, &va[idx..idx + n]);
+                let av = three_tap_var_vec::<S>(
+                    S::f32s::from_slice(simd, &va[idx - 2 * ts..idx - 2 * ts + n]),
+                    ac,
+                    S::f32s::from_slice(simd, &va[idx + 2 * ts..idx + 2 * ts + n]),
+                    three,
+                );
+                av.simd_lt(vv)
+                    .select(ac, vc)
+                    .store_slice(&mut ws[idx..idx + n]);
+                cc += n;
+            }
+            while cc < cc_end {
+                let idx = base + cc;
+                let vv = super::three_tap_variance(vd[idx - 2 * ts], vd[idx], vd[idx + 2 * ts]);
+                let av = super::three_tap_variance(va[idx - 2 * ts], va[idx], va[idx + 2 * ts]);
+                if av < vv {
+                    ws[idx] = va[idx];
+                }
+                cc += 1;
+            }
+        }
+    }
+
+    pub(super) fn select_v_diff_f32(
+        vd: &[f32],
+        va: &[f32],
+        ws: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        len: usize,
+    ) {
+        ws[..len].copy_from_slice(&vd[..len]);
+        dispatch!(Level::new(), simd => select_v_diff_f32_impl(simd, vd, va, ws, ts, tile_height, tile_width));
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn calc_hv_weights_f32_impl<S: Simd>(
+        simd: S,
+        vd: &[f32],
+        hd: &[f32],
+        vw: &[f32],
+        hw: &[f32],
+        vgd: &[f32],
+        hgd: &[f32],
+        hvw: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        pattern: BayerPattern,
+    ) {
+        let n = S::f32s::LEN;
+        let eps_sq_s = EPS_SQUARED as f32;
+        let eps_sq = S::f32s::splat(simd, eps_sq_s);
+        let quarter = S::f32s::splat(simd, 0.25);
+        let half = S::f32s::splat(simd, 0.5);
+        let one = S::f32s::splat(simd, 1.0);
+        let zero = S::f32s::splat(simd, 0.0);
+        let even_vals = [
+            1.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+        ];
+        let mask_even = S::f32s::from_slice(simd, &even_vals[..n]).simd_gt(half);
+        let mask_odd = !mask_even;
+
+        for rr in 6..tile_height - 6 {
+            let base = rr * ts;
+            let rb_even = !is_green(pattern, 6, rr);
+            let rb_mask = if rb_even { mask_even } else { mask_odd };
+            let cc_end = tile_width - 6;
+            let mut cc = 6;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let v0 = S::f32s::from_slice(simd, &vd[idx..idx + n]);
+                let vm1 = S::f32s::from_slice(simd, &vd[idx - ts..idx - ts + n]);
+                let vm2 = S::f32s::from_slice(simd, &vd[idx - 2 * ts..idx - 2 * ts + n]);
+                let vm3 = S::f32s::from_slice(simd, &vd[idx - 3 * ts..idx - 3 * ts + n]);
+                let vp1 = S::f32s::from_slice(simd, &vd[idx + ts..idx + ts + n]);
+                let vp2 = S::f32s::from_slice(simd, &vd[idx + 2 * ts..idx + 2 * ts + n]);
+                let vp3 = S::f32s::from_slice(simd, &vd[idx + 3 * ts..idx + 3 * ts + n]);
+
+                let h0 = S::f32s::from_slice(simd, &hd[idx..idx + n]);
+                let hm1 = S::f32s::from_slice(simd, &hd[idx - 1..idx - 1 + n]);
+                let hm2 = S::f32s::from_slice(simd, &hd[idx - 2..idx - 2 + n]);
+                let hm3 = S::f32s::from_slice(simd, &hd[idx - 3..idx - 3 + n]);
+                let hp1 = S::f32s::from_slice(simd, &hd[idx + 1..idx + 1 + n]);
+                let hp2 = S::f32s::from_slice(simd, &hd[idx + 2..idx + 2 + n]);
+                let hp3 = S::f32s::from_slice(simd, &hd[idx + 3..idx + 3 + n]);
+
+                let u_avg = (v0 + vm1 + vm2 + vm3) * quarter;
+                let d_avg = (v0 + vp1 + vp2 + vp3) * quarter;
+                let l_avg = (h0 + hm1 + hm2 + hm3) * quarter;
+                let r_avg = (h0 + hp1 + hp2 + hp3) * quarter;
+
+                let du0 = v0 - u_avg;
+                let du1 = vm1 - u_avg;
+                let du2 = vm2 - u_avg;
+                let du3 = vm3 - u_avg;
+                let u_var = du0 * du0 + du1 * du1 + du2 * du2 + du3 * du3;
+
+                let dd0 = v0 - d_avg;
+                let dd1 = vp1 - d_avg;
+                let dd2 = vp2 - d_avg;
+                let dd3 = vp3 - d_avg;
+                let d_var = dd0 * dd0 + dd1 * dd1 + dd2 * dd2 + dd3 * dd3;
+
+                let dl0 = h0 - l_avg;
+                let dl1 = hm1 - l_avg;
+                let dl2 = hm2 - l_avg;
+                let dl3 = hm3 - l_avg;
+                let l_var = dl0 * dl0 + dl1 * dl1 + dl2 * dl2 + dl3 * dl3;
+
+                let dr0 = h0 - r_avg;
+                let dr1 = hp1 - r_avg;
+                let dr2 = hp2 - r_avg;
+                let dr3 = hp3 - r_avg;
+                let r_var = dr0 * dr0 + dr1 * dr1 + dr2 * dr2 + dr3 * dr3;
+
+                let hw_l = S::f32s::from_slice(simd, &hw[idx - 1..idx - 1 + n]);
+                let hw_r = S::f32s::from_slice(simd, &hw[idx + 1..idx + 1 + n]);
+                let h_wt = hw_l / (hw_l + hw_r);
+                let vw_u = S::f32s::from_slice(simd, &vw[idx - ts..idx - ts + n]);
+                let vw_d = S::f32s::from_slice(simd, &vw[idx + ts..idx + ts + n]);
+                let v_wt = vw_u / (vw_u + vw_d);
+
+                let v_cvar = eps_sq + v_wt * d_var + (one - v_wt) * u_var;
+                let h_cvar = eps_sq + h_wt * r_var + (one - h_wt) * l_var;
+
+                let vgd0 = S::f32s::from_slice(simd, &vgd[idx..idx + n]);
+                let u_fluct = vgd0
+                    + S::f32s::from_slice(simd, &vgd[idx - ts..idx - ts + n])
+                    + S::f32s::from_slice(simd, &vgd[idx - 2 * ts..idx - 2 * ts + n]);
+                let d_fluct = vgd0
+                    + S::f32s::from_slice(simd, &vgd[idx + ts..idx + ts + n])
+                    + S::f32s::from_slice(simd, &vgd[idx + 2 * ts..idx + 2 * ts + n]);
+
+                let hgd0 = S::f32s::from_slice(simd, &hgd[idx..idx + n]);
+                let l_fluct = hgd0
+                    + S::f32s::from_slice(simd, &hgd[idx - 1..idx - 1 + n])
+                    + S::f32s::from_slice(simd, &hgd[idx - 2..idx - 2 + n]);
+                let r_fluct = hgd0
+                    + S::f32s::from_slice(simd, &hgd[idx + 1..idx + 1 + n])
+                    + S::f32s::from_slice(simd, &hgd[idx + 2..idx + 2 + n]);
+
+                let v_fluct = eps_sq + v_wt * d_fluct + (one - v_wt) * u_fluct;
+                let h_fluct = eps_sq + h_wt * r_fluct + (one - h_wt) * l_fluct;
+
+                let var_w = h_cvar / (v_cvar + h_cvar);
+                let fluct_w = h_fluct / (v_fluct + h_fluct);
+                let dv_w = half - var_w;
+                let df_w = half - fluct_w;
+                let pick_var = (dv_w * df_w).simd_gt(zero) & df_w.abs().simd_lt(dv_w.abs());
+                let new_w = pick_var.select(var_w, fluct_w);
+                let old_w = S::f32s::from_slice(simd, &hvw[idx..idx + n]);
+                rb_mask
+                    .select(new_w, old_w)
+                    .store_slice(&mut hvw[idx..idx + n]);
+                cc += n;
+            }
+            if cc < cc_end {
+                let start = if !is_green(pattern, cc, rr) {
+                    cc
+                } else {
+                    cc + 1
+                };
+                for c_col in (start..cc_end).step_by(2) {
+                    let idx = base + c_col;
+                    let u_avg =
+                        (vd[idx] + vd[idx - ts] + vd[idx - 2 * ts] + vd[idx - 3 * ts]) * 0.25;
+                    let d_avg =
+                        (vd[idx] + vd[idx + ts] + vd[idx + 2 * ts] + vd[idx + 3 * ts]) * 0.25;
+                    let l_avg = (hd[idx] + hd[idx - 1] + hd[idx - 2] + hd[idx - 3]) * 0.25;
+                    let r_avg = (hd[idx] + hd[idx + 1] + hd[idx + 2] + hd[idx + 3]) * 0.25;
+                    let u_var = (vd[idx] - u_avg).powi(2)
+                        + (vd[idx - ts] - u_avg).powi(2)
+                        + (vd[idx - 2 * ts] - u_avg).powi(2)
+                        + (vd[idx - 3 * ts] - u_avg).powi(2);
+                    let d_var = (vd[idx] - d_avg).powi(2)
+                        + (vd[idx + ts] - d_avg).powi(2)
+                        + (vd[idx + 2 * ts] - d_avg).powi(2)
+                        + (vd[idx + 3 * ts] - d_avg).powi(2);
+                    let l_var = (hd[idx] - l_avg).powi(2)
+                        + (hd[idx - 1] - l_avg).powi(2)
+                        + (hd[idx - 2] - l_avg).powi(2)
+                        + (hd[idx - 3] - l_avg).powi(2);
+                    let r_var = (hd[idx] - r_avg).powi(2)
+                        + (hd[idx + 1] - r_avg).powi(2)
+                        + (hd[idx + 2] - r_avg).powi(2)
+                        + (hd[idx + 3] - r_avg).powi(2);
+                    let h_wt = hw[idx - 1] / (hw[idx - 1] + hw[idx + 1]);
+                    let v_wt = vw[idx - ts] / (vw[idx - ts] + vw[idx + ts]);
+                    let v_cvar = eps_sq_s + v_wt * d_var + (1.0 - v_wt) * u_var;
+                    let h_cvar = eps_sq_s + h_wt * r_var + (1.0 - h_wt) * l_var;
+                    let u_fl = vgd[idx] + vgd[idx - ts] + vgd[idx - 2 * ts];
+                    let d_fl = vgd[idx] + vgd[idx + ts] + vgd[idx + 2 * ts];
+                    let l_fl = hgd[idx] + hgd[idx - 1] + hgd[idx - 2];
+                    let r_fl = hgd[idx] + hgd[idx + 1] + hgd[idx + 2];
+                    let v_fl = eps_sq_s + v_wt * d_fl + (1.0 - v_wt) * u_fl;
+                    let h_fl = eps_sq_s + h_wt * r_fl + (1.0 - h_wt) * l_fl;
+                    let var_w = h_cvar / (v_cvar + h_cvar);
+                    let fl_w = h_fl / (v_fl + h_fl);
+                    hvw[idx] = if (0.5 - var_w) * (0.5 - fl_w) > 0.0
+                        && (0.5 - fl_w).abs() < (0.5 - var_w).abs()
+                    {
+                        var_w
+                    } else {
+                        fl_w
+                    };
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn calc_hv_weights_f32(
+        vd: &[f32],
+        hd: &[f32],
+        vw: &[f32],
+        hw: &[f32],
+        vgd: &[f32],
+        hgd: &[f32],
+        hvw: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+        pattern: BayerPattern,
+    ) {
+        dispatch!(Level::new(), simd => calc_hv_weights_f32_impl(
+            simd, vd, hd, vw, hw, vgd, hgd, hvw, ts, tile_height, tile_width, pattern
+        ));
+    }
+
+    #[inline(always)]
+    fn detect_nyquist_test_f32_impl<S: Simd>(
+        simd: S,
+        ds: &[f32],
+        gss: &[f32],
+        nt: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        let n = S::f32s::LEN;
+        let go0 = S::f32s::splat(simd, GAUSS_ODD[0] as f32);
+        let go1 = S::f32s::splat(simd, GAUSS_ODD[1] as f32);
+        let go2 = S::f32s::splat(simd, GAUSS_ODD[2] as f32);
+        let go3 = S::f32s::splat(simd, GAUSS_ODD[3] as f32);
+        let gg0 = S::f32s::splat(simd, GAUSS_GRADIENT[0] as f32);
+        let gg1 = S::f32s::splat(simd, GAUSS_GRADIENT[1] as f32);
+        let gg2 = S::f32s::splat(simd, GAUSS_GRADIENT[2] as f32);
+        let gg3 = S::f32s::splat(simd, GAUSS_GRADIENT[3] as f32);
+        let gg4 = S::f32s::splat(simd, GAUSS_GRADIENT[4] as f32);
+        let gg5 = S::f32s::splat(simd, GAUSS_GRADIENT[5] as f32);
+
+        let m1 = ts + 1;
+        let m2 = 2 * ts + 2;
+        let p1 = 1_isize - ts as isize;
+        let p2 = 2_isize - 2 * ts as isize;
+
+        for rr in 6..tile_height - 6 {
+            let base = rr * ts;
+            let cc_end = tile_width - 6;
+            let mut cc = 6;
+            while cc + n <= cc_end {
+                let idx = base + cc;
+                let ip1 = super::offset(idx, p1);
+                let ip2 = super::offset(idx, p2);
+                let im1 = super::offset(idx, -p1);
+                let im2 = super::offset(idx, -p2);
+
+                let d_term = go0 * S::f32s::from_slice(simd, &ds[idx..idx + n])
+                    + go1
+                        * (S::f32s::from_slice(simd, &ds[idx - m1..idx - m1 + n])
+                            + S::f32s::from_slice(simd, &ds[ip1..ip1 + n])
+                            + S::f32s::from_slice(simd, &ds[im1..im1 + n])
+                            + S::f32s::from_slice(simd, &ds[idx + m1..idx + m1 + n]))
+                    + go2
+                        * (S::f32s::from_slice(simd, &ds[idx - 2 * ts..idx - 2 * ts + n])
+                            + S::f32s::from_slice(simd, &ds[idx - 2..idx - 2 + n])
+                            + S::f32s::from_slice(simd, &ds[idx + 2..idx + 2 + n])
+                            + S::f32s::from_slice(simd, &ds[idx + 2 * ts..idx + 2 * ts + n]))
+                    + go3
+                        * (S::f32s::from_slice(simd, &ds[idx - m2..idx - m2 + n])
+                            + S::f32s::from_slice(simd, &ds[ip2..ip2 + n])
+                            + S::f32s::from_slice(simd, &ds[im2..im2 + n])
+                            + S::f32s::from_slice(simd, &ds[idx + m2..idx + m2 + n]));
+
+                let g_term = gg0 * S::f32s::from_slice(simd, &gss[idx..idx + n])
+                    + gg1
+                        * (S::f32s::from_slice(simd, &gss[idx - ts..idx - ts + n])
+                            + S::f32s::from_slice(simd, &gss[idx + 1..idx + 1 + n])
+                            + S::f32s::from_slice(simd, &gss[idx - 1..idx - 1 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + ts..idx + ts + n]))
+                    + gg2
+                        * (S::f32s::from_slice(simd, &gss[idx - m1..idx - m1 + n])
+                            + S::f32s::from_slice(simd, &gss[ip1..ip1 + n])
+                            + S::f32s::from_slice(simd, &gss[im1..im1 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + m1..idx + m1 + n]))
+                    + gg3
+                        * (S::f32s::from_slice(simd, &gss[idx - 2 * ts..idx - 2 * ts + n])
+                            + S::f32s::from_slice(simd, &gss[idx - 2..idx - 2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + 2..idx + 2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + 2 * ts..idx + 2 * ts + n]))
+                    + gg4
+                        * (S::f32s::from_slice(simd, &gss[idx - 2 * ts - 1..idx - 2 * ts - 1 + n])
+                            + S::f32s::from_slice(
+                                simd,
+                                &gss[idx - 2 * ts + 1..idx - 2 * ts + 1 + n],
+                            )
+                            + S::f32s::from_slice(simd, &gss[idx - ts - 2..idx - ts - 2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx - ts + 2..idx - ts + 2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + ts - 2..idx + ts - 2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + ts + 2..idx + ts + 2 + n])
+                            + S::f32s::from_slice(
+                                simd,
+                                &gss[idx + 2 * ts - 1..idx + 2 * ts - 1 + n],
+                            )
+                            + S::f32s::from_slice(
+                                simd,
+                                &gss[idx + 2 * ts + 1..idx + 2 * ts + 1 + n],
+                            ))
+                    + gg5
+                        * (S::f32s::from_slice(simd, &gss[idx - m2..idx - m2 + n])
+                            + S::f32s::from_slice(simd, &gss[ip2..ip2 + n])
+                            + S::f32s::from_slice(simd, &gss[im2..im2 + n])
+                            + S::f32s::from_slice(simd, &gss[idx + m2..idx + m2 + n]));
+
+                (d_term - g_term).store_slice(&mut nt[idx..idx + n]);
+                cc += n;
+            }
+            while cc < cc_end {
+                let idx = base + cc;
+                let ip1 = super::offset(idx, p1);
+                let ip2 = super::offset(idx, p2);
+                let im1 = super::offset(idx, -p1);
+                let im2 = super::offset(idx, -p2);
+                nt[idx] = (GAUSS_ODD[0] as f32) * ds[idx]
+                    + (GAUSS_ODD[1] as f32) * (ds[idx - m1] + ds[ip1] + ds[im1] + ds[idx + m1])
+                    + (GAUSS_ODD[2] as f32)
+                        * (ds[idx - 2 * ts] + ds[idx - 2] + ds[idx + 2] + ds[idx + 2 * ts])
+                    + (GAUSS_ODD[3] as f32) * (ds[idx - m2] + ds[ip2] + ds[im2] + ds[idx + m2])
+                    - ((GAUSS_GRADIENT[0] as f32) * gss[idx]
+                        + (GAUSS_GRADIENT[1] as f32)
+                            * (gss[idx - ts] + gss[idx + 1] + gss[idx - 1] + gss[idx + ts])
+                        + (GAUSS_GRADIENT[2] as f32)
+                            * (gss[idx - m1] + gss[ip1] + gss[im1] + gss[idx + m1])
+                        + (GAUSS_GRADIENT[3] as f32)
+                            * (gss[idx - 2 * ts]
+                                + gss[idx - 2]
+                                + gss[idx + 2]
+                                + gss[idx + 2 * ts])
+                        + (GAUSS_GRADIENT[4] as f32)
+                            * (gss[idx - 2 * ts - 1]
+                                + gss[idx - 2 * ts + 1]
+                                + gss[idx - ts - 2]
+                                + gss[idx - ts + 2]
+                                + gss[idx + ts - 2]
+                                + gss[idx + ts + 2]
+                                + gss[idx + 2 * ts - 1]
+                                + gss[idx + 2 * ts + 1])
+                        + (GAUSS_GRADIENT[5] as f32)
+                            * (gss[idx - m2] + gss[ip2] + gss[im2] + gss[idx + m2]));
+                cc += 1;
+            }
+        }
+    }
+
+    pub(super) fn detect_nyquist_test_f32(
+        ds: &[f32],
+        gss: &[f32],
+        nt: &mut [f32],
+        ts: usize,
+        tile_height: usize,
+        tile_width: usize,
+    ) {
+        dispatch!(Level::new(), simd => detect_nyquist_test_f32_impl(simd, ds, gss, nt, ts, tile_height, tile_width));
+    }
 }
 
 #[cfg(test)]

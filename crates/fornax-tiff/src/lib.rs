@@ -13,6 +13,8 @@ mod parser;
 pub mod raster;
 #[cfg(feature = "image-io")]
 mod reader;
+#[cfg(feature = "image-io")]
+mod simd;
 pub mod value;
 pub mod writer;
 

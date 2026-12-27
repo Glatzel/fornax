@@ -207,31 +207,63 @@ fn decode_float(
     if bits == 64 {
         let sample_count = geometry.sample_count()?;
         let mut output = zeroed_samples(sample_count)?;
-        decode_float_with(geometry, bytes_per_sample, payloads, &mut output, |bytes| {
-            f64::from_bits(read_u64(bytes, byte_order))
-        })?;
+        par_tiles(
+            geometry,
+            bytes_per_sample,
+            payloads,
+            &mut output,
+            |source, target| {
+                if byte_order == native_order() {
+                    bytemuck::cast_slice_mut(target).copy_from_slice(source);
+                } else {
+                    crate::simd::read_u64_bswap(source, bytemuck::cast_slice_mut(target));
+                }
+            },
+        )?;
         return buffer_f64(geometry.width, geometry.height, output);
     }
     let sample_count = geometry.sample_count()?;
     let mut output = zeroed_samples(sample_count)?;
 
-    // Width and byte order are resolved once here, not per sample.
-    macro_rules! go {
-        ($read:expr) => {
-            decode_float_with(geometry, bytes_per_sample, payloads, &mut output, $read)?
-        };
-    }
-    match (bits, byte_order) {
-        (16, ByteOrder::Little) => {
-            go!(|b| extend_fp16(u32::from(read_u16(b, ByteOrder::Little))));
+    match bits {
+        16 => {
+            let swap_bytes = byte_order != native_order();
+            par_tiles(
+                geometry,
+                bytes_per_sample,
+                payloads,
+                &mut output,
+                |source, target| {
+                    let done = crate::simd::decode_fp16_prefix(source, target, swap_bytes);
+                    for (dst, bytes) in target[done..]
+                        .iter_mut()
+                        .zip(source[done * 2..].as_chunks::<2>().0)
+                    {
+                        *dst = extend_fp16(u32::from(read_u16(bytes, byte_order)));
+                    }
+                },
+            )?;
         }
-        (16, ByteOrder::Big) => {
-            go!(|b| extend_fp16(u32::from(read_u16(b, ByteOrder::Big))));
+        24 => {
+            decode_float_with(geometry, bytes_per_sample, payloads, &mut output, |b| {
+                extend_fp24(read_u24(b, byte_order))
+            })?;
         }
-        (24, ByteOrder::Little) => go!(|b| extend_fp24(read_u24(b, ByteOrder::Little))),
-        (24, ByteOrder::Big) => go!(|b| extend_fp24(read_u24(b, ByteOrder::Big))),
-        (32, ByteOrder::Little) => go!(|b| f32::from_bits(read_u32(b, ByteOrder::Little))),
-        (32, ByteOrder::Big) => go!(|b| f32::from_bits(read_u32(b, ByteOrder::Big))),
+        32 => {
+            par_tiles(
+                geometry,
+                bytes_per_sample,
+                payloads,
+                &mut output,
+                |source, target| {
+                    if byte_order == native_order() {
+                        bytemuck::cast_slice_mut(target).copy_from_slice(source);
+                    } else {
+                        crate::simd::read_u32_bswap(source, bytemuck::cast_slice_mut(target));
+                    }
+                },
+            )?;
+        }
         _ => unreachable!("the sample width is validated above"),
     }
     buffer_f32(geometry.width, geometry.height, output)
@@ -583,48 +615,54 @@ fn unpack_row_u16(source: &[u8], target: &mut [u16], bits: u16, byte_order: Byte
         10 => unpack_10_msb(source, target),
         12 => unpack_12_msb(source, target),
         14 => unpack_14_msb(source, target),
-        16 if byte_order == native_order() => {
-            let byte_count = target.len() * 2;
-            bytemuck::cast_slice_mut(target).copy_from_slice(&source[..byte_count]);
-        }
-        16 => {
-            for (target, source) in target.iter_mut().zip(source.as_chunks::<2>().0) {
-                *target = read_u16(source, byte_order);
-            }
-        }
+        16 => crate::simd::unpack_u16_words(
+            &source[..target.len() * 2],
+            target,
+            byte_order != native_order(),
+            u16::MAX,
+        ),
         _ => unpack_scalar(source, target, usize::from(bits), false),
     }
 }
 
 fn unpack_10_msb(source: &[u8], target: &mut [u16]) {
+    let done = crate::simd::unpack_10_msb_prefix(source, target);
+    let mut group = done / 4;
     let groups = (target.len() / 4).min(source.len() / 5);
-    for group in 0..groups {
+    while group < groups {
         let bytes = &source[group * 5..][..5];
         target[group * 4] = (u16::from(bytes[0]) << 2) | (u16::from(bytes[1]) >> 6);
         target[group * 4 + 1] = (u16::from(bytes[1] & 0x3f) << 4) | (u16::from(bytes[2]) >> 4);
         target[group * 4 + 2] = (u16::from(bytes[2] & 0x0f) << 6) | (u16::from(bytes[3]) >> 2);
         target[group * 4 + 3] = (u16::from(bytes[3] & 0x03) << 8) | u16::from(bytes[4]);
+        group += 1;
     }
     unpack_scalar(&source[groups * 5..], &mut target[groups * 4..], 10, false);
 }
 
 fn unpack_12_msb(source: &[u8], target: &mut [u16]) {
+    let done = crate::simd::unpack_12_msb_prefix(source, target);
+    let mut group = done / 2;
     let groups = (target.len() / 2).min(source.len() / 3);
-    for group in 0..groups {
+    while group < groups {
         let bytes = &source[group * 3..][..3];
         target[group * 2] = (u16::from(bytes[0]) << 4) | (u16::from(bytes[1]) >> 4);
         target[group * 2 + 1] = (u16::from(bytes[1] & 0x0f) << 8) | u16::from(bytes[2]);
+        group += 1;
     }
     unpack_scalar(&source[groups * 3..], &mut target[groups * 2..], 12, false);
 }
 
 #[cfg(test)]
 fn unpack_12_lsb(source: &[u8], target: &mut [u16]) {
+    let done = crate::simd::unpack_12_lsb_prefix(source, target);
+    let mut group = done / 2;
     let groups = (target.len() / 2).min(source.len() / 3);
-    for group in 0..groups {
+    while group < groups {
         let bytes = &source[group * 3..][..3];
         target[group * 2] = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
         target[group * 2 + 1] = (u16::from(bytes[1]) >> 4) | (u16::from(bytes[2]) << 4);
+        group += 1;
     }
     unpack_scalar(&source[groups * 3..], &mut target[groups * 2..], 12, true);
 }
@@ -636,8 +674,10 @@ fn unpack_14_msb_kernel(source: &[u8], target: &mut [u16]) {
     const GROUP_SAMPLES: usize = 8;
     const MASK: u64 = 0x3fff;
 
+    let done = crate::simd::unpack_14_msb_prefix(source, target);
+    let mut group = done / GROUP_SAMPLES;
     let groups = (target.len() / GROUP_SAMPLES).min(source.len() / GROUP_BYTES);
-    for group in 0..groups {
+    while group < groups {
         let bytes = &source[group * GROUP_BYTES..][..GROUP_BYTES];
         let high = u64::from_be_bytes(
             bytes[..8]
@@ -656,6 +696,7 @@ fn unpack_14_msb_kernel(source: &[u8], target: &mut [u16]) {
         target[5] = ((low >> 28) & MASK) as u16;
         target[6] = ((low >> 14) & MASK) as u16;
         target[7] = (low & MASK) as u16;
+        group += 1;
     }
     unpack_scalar(
         &source[groups * GROUP_BYTES..],
@@ -726,45 +767,25 @@ impl Sample for u8 {
     }
 }
 
-macro_rules! impl_sample {
-    ($ty:ty, $bytes:expr) => {
-        impl Sample for $ty {
-            const BYTES: usize = $bytes;
-
-            fn read_row(source: &[u8], target: &mut [Self], byte_order: ByteOrder) {
-                let chunks = source.chunks_exact($bytes);
-                match byte_order {
-                    ByteOrder::Little => {
-                        for (target, bytes) in target.iter_mut().zip(chunks) {
-                            *target = <$ty>::from_le_bytes(bytes.try_into().expect("fixed width"));
-                        }
-                    }
-                    ByteOrder::Big => {
-                        for (target, bytes) in target.iter_mut().zip(chunks) {
-                            *target = <$ty>::from_be_bytes(bytes.try_into().expect("fixed width"));
-                        }
-                    }
-                }
-            }
-        }
-    };
-}
-
 impl Sample for u16 {
     const BYTES: usize = 2;
+
+    fn read_row(source: &[u8], target: &mut [Self], byte_order: ByteOrder) {
+        crate::simd::unpack_u16_words(source, target, byte_order != native_order(), u16::MAX);
+    }
+}
+
+impl Sample for u32 {
+    const BYTES: usize = 4;
 
     fn read_row(source: &[u8], target: &mut [Self], byte_order: ByteOrder) {
         if byte_order == native_order() {
             bytemuck::cast_slice_mut(target).copy_from_slice(source);
         } else {
-            for (target, bytes) in target.iter_mut().zip(source.as_chunks::<2>().0) {
-                *target = read_u16(bytes, byte_order);
-            }
+            crate::simd::read_u32_bswap(source, target);
         }
     }
 }
-
-impl_sample!(u32, 4);
 
 /// Copies tiles straight into the typed output, with no intermediate byte
 /// buffer.
@@ -866,6 +887,12 @@ pub fn unpack_u16_word_rows(
                 bytemuck::cast_slice_mut(target).copy_from_slice(source);
             });
         return Ok(());
+    } else if payloads.len() == 1 && !should_parallelize_word_rows(output.len(), threads) {
+        let source = payloads[0]
+            .get(..byte_count)
+            .ok_or_else(|| invalid("word-row strip is truncated"))?;
+        crate::simd::unpack_u16_words(source, output, byte_order != native_order(), mask);
+        return Ok(());
     }
 
     let unpack_row = |row: usize, target: &mut [u16]| {
@@ -902,22 +929,7 @@ const fn should_parallelize_word_rows(sample_count: usize, threads: usize) -> bo
 }
 
 fn unpack_u16_word_row(source: &[u8], target: &mut [u16], byte_order: ByteOrder, mask: u16) {
-    if byte_order == native_order() && mask == u16::MAX {
-        bytemuck::cast_slice_mut(target).copy_from_slice(source);
-        return;
-    }
-    match byte_order {
-        ByteOrder::Little => {
-            for (target, bytes) in target.iter_mut().zip(source.as_chunks::<2>().0) {
-                *target = u16::from_le_bytes(*bytes) & mask;
-            }
-        }
-        ByteOrder::Big => {
-            for (target, bytes) in target.iter_mut().zip(source.as_chunks::<2>().0) {
-                *target = u16::from_be_bytes(*bytes) & mask;
-            }
-        }
-    }
+    crate::simd::unpack_u16_words(source, target, byte_order != native_order(), mask);
 }
 
 const fn low_u8(value: u32) -> u8 { value.to_le_bytes()[0] }
@@ -955,21 +967,15 @@ pub const fn read_u24(bytes: &[u8], byte_order: ByteOrder) -> u32 {
     }
 }
 
+#[cfg_attr(
+    not(feature = "deflate"),
+    allow(dead_code, reason = "used by deflate feature")
+)]
 pub const fn read_u32(bytes: &[u8], byte_order: ByteOrder) -> u32 {
     let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
     match byte_order {
         ByteOrder::Little => u32::from_le_bytes(bytes),
         ByteOrder::Big => u32::from_be_bytes(bytes),
-    }
-}
-
-const fn read_u64(bytes: &[u8], byte_order: ByteOrder) -> u64 {
-    let bytes = [
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ];
-    match byte_order {
-        ByteOrder::Little => u64::from_le_bytes(bytes),
-        ByteOrder::Big => u64::from_be_bytes(bytes),
     }
 }
 

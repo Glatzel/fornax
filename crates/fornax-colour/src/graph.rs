@@ -398,6 +398,12 @@ pub struct FusionGroup<T = f64> {
 #[derive(Clone)]
 enum EdgeOp<T> {
     Matrix(Mat3<T>),
+    TransferEncode(TransferFunction<T>),
+    TransferDecode(TransferFunction<T>),
+    XyzToLab(Vec3<T>),
+    LabToXyz(Vec3<T>),
+    XyzToOklab,
+    OklabToXyz,
     Fn(TransformFn<T>),
 }
 
@@ -413,8 +419,14 @@ struct GraphEdge<T: ColourFloat> {
 }
 
 #[derive(Clone)]
-enum CompiledStage<T> {
+pub(crate) enum CompiledStage<T> {
     Matrix(Mat3<T>),
+    TransferEncode(TransferFunction<T>),
+    TransferDecode(TransferFunction<T>),
+    XyzToLab(Vec3<T>),
+    LabToXyz(Vec3<T>),
+    XyzToOklab,
+    OklabToXyz,
     Fn(TransformFn<T>),
 }
 
@@ -422,6 +434,12 @@ impl<T: ColourFloat> fmt::Debug for CompiledStage<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Matrix(m) => formatter.debug_tuple("Matrix").field(m).finish(),
+            Self::TransferEncode(tf) => formatter.debug_tuple("TransferEncode").field(tf).finish(),
+            Self::TransferDecode(tf) => formatter.debug_tuple("TransferDecode").field(tf).finish(),
+            Self::XyzToLab(wp) => formatter.debug_tuple("XyzToLab").field(wp).finish(),
+            Self::LabToXyz(wp) => formatter.debug_tuple("LabToXyz").field(wp).finish(),
+            Self::XyzToOklab => formatter.write_str("XyzToOklab"),
+            Self::OklabToXyz => formatter.write_str("OklabToXyz"),
             Self::Fn(_) => formatter.write_str("Fn(<closure>)"),
         }
     }
@@ -717,7 +735,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                     description: format!("Decode {} transfer function ({tf})", spec.name),
                     cost: 12,
                     kind: StepKind::TransferDecode(tf),
-                    op: EdgeOp::Fn(Arc::new(move |rgb| tf.decode_rgb(rgb))),
+                    op: EdgeOp::TransferDecode(tf),
                 },
             );
             self.insert_edge(
@@ -729,7 +747,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                     description: format!("Encode {} transfer function ({tf})", spec.name),
                     cost: 12,
                     kind: StepKind::TransferEncode(tf),
-                    op: EdgeOp::Fn(Arc::new(move |rgb| tf.encode_rgb(rgb))),
+                    op: EdgeOp::TransferEncode(tf),
                 },
             );
         }
@@ -1142,7 +1160,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                     description: format!("Convert CIE XYZ ({ill}) to CIE L*a*b* ({ill})"),
                     cost: 10,
                     kind: StepKind::NonLinear,
-                    op: EdgeOp::Fn(Arc::new(move |xyz| xyz_to_lab(xyz, wp_xyz))),
+                    op: EdgeOp::XyzToLab(wp_xyz),
                 },
             );
             self.insert_edge(
@@ -1154,7 +1172,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                     description: format!("Convert CIE L*a*b* ({ill}) to CIE XYZ ({ill})"),
                     cost: 10,
                     kind: StepKind::NonLinear,
-                    op: EdgeOp::Fn(Arc::new(move |lab| lab_to_xyz(lab, wp_xyz))),
+                    op: EdgeOp::LabToXyz(wp_xyz),
                 },
             );
             self.insert_edge(
@@ -1280,7 +1298,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                 description: "Convert CIE XYZ (D65) to Oklab".into(),
                 cost: 10,
                 kind: StepKind::NonLinear,
-                op: EdgeOp::Fn(Arc::new(xyz_to_oklab)),
+                op: EdgeOp::XyzToOklab,
             },
         );
         self.insert_edge(
@@ -1292,7 +1310,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                 description: "Convert Oklab to CIE XYZ (D65)".into(),
                 cost: 10,
                 kind: StepKind::NonLinear,
-                op: EdgeOp::Fn(Arc::new(oklab_to_xyz)),
+                op: EdgeOp::OklabToXyz,
             },
         );
         self.insert_edge(
@@ -1367,7 +1385,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                         description: format!("Decode {space} transfer function ({tf})"),
                         cost: 12,
                         kind: StepKind::TransferDecode(tf),
-                        op: EdgeOp::Fn(Arc::new(move |rgb| tf.decode_rgb(rgb))),
+                        op: EdgeOp::TransferDecode(tf),
                     },
                 );
                 self.insert_edge(
@@ -1379,7 +1397,7 @@ impl<T: ColourFloat> ConversionGraph<T> {
                         description: format!("Encode {space} transfer function ({tf})"),
                         cost: 12,
                         kind: StepKind::TransferEncode(tf),
-                        op: EdgeOp::Fn(Arc::new(move |rgb| tf.encode_rgb(rgb))),
+                        op: EdgeOp::TransferEncode(tf),
                     },
                 );
                 enc
@@ -1512,7 +1530,7 @@ fn compile_stages<T: ColourFloat>(
                     None => (idx, idx, *m),
                 });
             }
-            EdgeOp::Fn(f) => {
+            op => {
                 if let Some((start, end, acc)) = pending_matrix.take() {
                     if end > start {
                         fusion_groups.push(FusionGroup {
@@ -1523,7 +1541,16 @@ fn compile_stages<T: ColourFloat>(
                     }
                     stages.push(CompiledStage::Matrix(acc));
                 }
-                stages.push(CompiledStage::Fn(Arc::clone(f)));
+                stages.push(match op {
+                    EdgeOp::Matrix(_) => unreachable!(),
+                    EdgeOp::TransferEncode(tf) => CompiledStage::TransferEncode(*tf),
+                    EdgeOp::TransferDecode(tf) => CompiledStage::TransferDecode(*tf),
+                    EdgeOp::XyzToLab(wp) => CompiledStage::XyzToLab(*wp),
+                    EdgeOp::LabToXyz(wp) => CompiledStage::LabToXyz(*wp),
+                    EdgeOp::XyzToOklab => CompiledStage::XyzToOklab,
+                    EdgeOp::OklabToXyz => CompiledStage::OklabToXyz,
+                    EdgeOp::Fn(f) => CompiledStage::Fn(Arc::clone(f)),
+                });
             }
         }
     }
@@ -1644,6 +1671,12 @@ impl<T: ColourFloat> ConversionPlan<T> {
         for stage in &self.stages {
             value = match stage {
                 CompiledStage::Matrix(m) => mat3_mul_vec3(m, value),
+                CompiledStage::TransferEncode(tf) => tf.encode_rgb(value),
+                CompiledStage::TransferDecode(tf) => tf.decode_rgb(value),
+                CompiledStage::XyzToLab(wp) => xyz_to_lab(value, *wp),
+                CompiledStage::LabToXyz(wp) => lab_to_xyz(value, *wp),
+                CompiledStage::XyzToOklab => xyz_to_oklab(value),
+                CompiledStage::OklabToXyz => oklab_to_xyz(value),
                 CompiledStage::Fn(f) => f(value),
             };
         }
@@ -1684,21 +1717,13 @@ impl<T: ColourFloat> ConversionPlan<T> {
 
         #[cfg(feature = "parallel")]
         if samples.len() >= 12_288 {
-            samples.par_chunks_mut(3).for_each(|px| {
-                let out = self.convert([px[0], px[1], px[2]]);
-                px[0] = out[0];
-                px[1] = out[1];
-                px[2] = out[2];
+            samples.par_chunks_mut(12_288).for_each(|chunk| {
+                T::execute_stages_chunk_simd(&self.stages, chunk);
             });
             return Ok(());
         }
 
-        for px in samples.as_chunks_mut::<3>().0 {
-            let out = self.convert([px[0], px[1], px[2]]);
-            px[0] = out[0];
-            px[1] = out[1];
-            px[2] = out[2];
-        }
+        T::execute_stages_chunk_simd(&self.stages, samples);
         Ok(())
     }
 
@@ -1830,22 +1855,33 @@ impl ConversionPlan<f64> {
         }
 
         if let Some(m) = self.fused_matrix() {
-            let mf = [
-                [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
-                [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
-                [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
-            ];
+            let mf = cast_mat3_f32(&m);
             apply_matrix_slice(&mf, samples);
+            return Ok(());
+        }
+
+        if let Some(stages_f32) = compile_stages_f32(&self.stages) {
+            #[cfg(feature = "parallel")]
+            if samples.len() >= 12_288 {
+                samples.par_chunks_mut(12_288).for_each(|chunk| {
+                    crate::simd::execute_stages_chunk_f32(&stages_f32, chunk);
+                });
+                return Ok(());
+            }
+
+            crate::simd::execute_stages_chunk_f32(&stages_f32, samples);
             return Ok(());
         }
 
         #[cfg(feature = "parallel")]
         if samples.len() >= 12_288 {
-            samples.par_chunks_mut(3).for_each(|px| {
-                let out = self.convert_f32([px[0], px[1], px[2]]);
-                px[0] = out[0];
-                px[1] = out[1];
-                px[2] = out[2];
+            samples.par_chunks_mut(12_288).for_each(|chunk| {
+                for px in chunk.as_chunks_mut::<3>().0 {
+                    let out = self.convert_f32([px[0], px[1], px[2]]);
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
+                }
             });
             return Ok(());
         }
@@ -1878,22 +1914,66 @@ impl<T: ColourFloat> fmt::Display for ConversionPlan<T> {
     }
 }
 
+fn cast_mat3_f32(m: &Mat3<f64>) -> Mat3<f32> {
+    [
+        [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
+        [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
+        [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
+    ]
+}
+
+fn cast_tf_f32(tf: TransferFunction<f64>) -> TransferFunction<f32> {
+    match tf {
+        TransferFunction::Linear => TransferFunction::Linear,
+        TransferFunction::Srgb => TransferFunction::Srgb,
+        TransferFunction::Gamma(g) => TransferFunction::Gamma(g as f32),
+        TransferFunction::AdobeRgb => TransferFunction::AdobeRgb,
+        TransferFunction::ProPhotoRgb => TransferFunction::ProPhotoRgb,
+        TransferFunction::Bt709 => TransferFunction::Bt709,
+        TransferFunction::Bt2020 => TransferFunction::Bt2020,
+        TransferFunction::DciP3 => TransferFunction::DciP3,
+        TransferFunction::Pq => TransferFunction::Pq,
+        TransferFunction::Hlg => TransferFunction::Hlg,
+        TransferFunction::AcesCct => TransferFunction::AcesCct,
+    }
+}
+
+fn compile_stages_f32(stages: &[CompiledStage<f64>]) -> Option<Vec<CompiledStage<f32>>> {
+    stages
+        .iter()
+        .map(|s| match s {
+            CompiledStage::Matrix(m) => Some(CompiledStage::Matrix(cast_mat3_f32(m))),
+            CompiledStage::TransferEncode(tf) => {
+                Some(CompiledStage::TransferEncode(cast_tf_f32(*tf)))
+            }
+            CompiledStage::TransferDecode(tf) => {
+                Some(CompiledStage::TransferDecode(cast_tf_f32(*tf)))
+            }
+            CompiledStage::XyzToLab(wp) => Some(CompiledStage::XyzToLab([
+                wp[0] as f32,
+                wp[1] as f32,
+                wp[2] as f32,
+            ])),
+            CompiledStage::LabToXyz(wp) => Some(CompiledStage::LabToXyz([
+                wp[0] as f32,
+                wp[1] as f32,
+                wp[2] as f32,
+            ])),
+            CompiledStage::XyzToOklab => Some(CompiledStage::XyzToOklab),
+            CompiledStage::OklabToXyz => Some(CompiledStage::OklabToXyz),
+            CompiledStage::Fn(_) => None,
+        })
+        .collect()
+}
+
 fn apply_matrix_slice<T: ColourFloat>(m: &Mat3<T>, samples: &mut [T]) {
     #[cfg(feature = "parallel")]
     if samples.len() >= 12_288 {
-        samples.par_chunks_mut(3).for_each(|px| {
-            let out = mat3_mul_vec3(m, [px[0], px[1], px[2]]);
-            px[0] = out[0];
-            px[1] = out[1];
-            px[2] = out[2];
+        samples.par_chunks_mut(12_288).for_each(|chunk| {
+            T::apply_matrix_slice_simd(m, chunk);
         });
         return;
     }
 
-    for px in samples.as_chunks_mut::<3>().0 {
-        let out = mat3_mul_vec3(m, [px[0], px[1], px[2]]);
-        px[0] = out[0];
-        px[1] = out[1];
-        px[2] = out[2];
-    }
+    T::apply_matrix_slice_simd(m, samples);
 }

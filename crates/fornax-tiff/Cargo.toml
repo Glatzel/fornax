@@ -8,7 +8,7 @@ all-features = true
 
 [features]
 default = ["image-io", "lzw", "packbits"]
-image-io = ["dep:fornax-core", "dep:image", "raster"]
+image-io = ["dep:fearless_simd", "dep:fornax-core", "dep:image", "dep:rayon", "raster"]
 jpegxl = ["fornax-codec/jpegxl", "raster"]
 lossy-jpeg = ["fornax-codec/lossy-jpeg", "raster"]
 lzw = ["fornax-codec/lzw", "raster"]
@@ -17,12 +17,14 @@ raster = ["dep:fornax-codec"]
 zstd = ["fornax-codec/zstd", "raster"]
 
 [dependencies]
+fearless_simd = { workspace = true, optional = true }
 fornax-codec = { workspace = true, default-features = false, features = ["deflate", "lossless-jpeg"], optional = true }
 fornax-core = { workspace = true, optional = true }
 fornax-io.workspace = true
 image = { workspace = true, optional = true }
 mischief-api.workspace = true
 num_enum.workspace = true
+rayon = { workspace = true, optional = true }
 strum.workspace = true
 
 [dev-dependencies]

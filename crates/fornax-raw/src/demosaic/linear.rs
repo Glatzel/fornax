@@ -233,23 +233,23 @@ fn interior_px<T, const CH: u8>(p: &[T], c: &[T], n: &[T], x: usize, out: &mut [
 where
     T: RawFloat,
 {
-    let two = num!(2);
-    let four = num!(4);
+    let half = num!(0.5);
+    let quarter = num!(0.25);
     let (l, r, t, b) = (c[x - 1], c[x + 1], p[x], n[x]);
     let ctr = c[x];
     let rgb = match CH {
         CH_R | CH_B => {
-            let cross = (l + r + t + b) / four;
-            let diag = (p[x - 1] + p[x + 1] + n[x - 1] + n[x + 1]) / four;
+            let cross = (l + r + t + b) * quarter;
+            let diag = (p[x - 1] + p[x + 1] + n[x - 1] + n[x + 1]) * quarter;
             if CH == CH_R {
                 [ctr, cross, diag]
             } else {
                 [diag, cross, ctr]
             }
         }
-        CH_G => [(l + r) / two, ctr, (t + b) / two],
+        CH_G => [(l + r) * half, ctr, (t + b) * half],
         // G2
-        _ => [(t + b) / two, ctr, (l + r) / two],
+        _ => [(t + b) * half, ctr, (l + r) * half],
     };
     out[x * 3..x * 3 + 3].copy_from_slice(&rgb);
 }
@@ -264,6 +264,21 @@ where
     let w = cur.len();
     assert!(prev.len() == w && next.len() == w && out.len() == 3 * w);
     let mut x = 1; // odd -> CO, then even -> CE, ...
+    if let (Some(p_f32), Some(c_f32), Some(n_f32), Some(out_f32)) = (
+        crate::simd::try_cast_slice::<T, f32>(prev),
+        crate::simd::try_cast_slice::<T, f32>(cur),
+        crate::simd::try_cast_slice::<T, f32>(next),
+        crate::simd::try_cast_slice_mut::<T, f32>(out),
+    ) {
+        x = linear_simd::interior_row_f32::<CE, CO>(p_f32, c_f32, n_f32, out_f32);
+    } else if let (Some(p_f64), Some(c_f64), Some(n_f64), Some(out_f64)) = (
+        crate::simd::try_cast_slice::<T, f64>(prev),
+        crate::simd::try_cast_slice::<T, f64>(cur),
+        crate::simd::try_cast_slice::<T, f64>(next),
+        crate::simd::try_cast_slice_mut::<T, f64>(out),
+    ) {
+        x = linear_simd::interior_row_f64::<CE, CO>(p_f64, c_f64, n_f64, out_f64);
+    }
     while x + 2 < w {
         interior_px::<T, CO>(prev, cur, next, x, out);
         interior_px::<T, CE>(prev, cur, next, x + 1, out);
@@ -271,6 +286,190 @@ where
     }
     if x + 1 < w {
         interior_px::<T, CO>(prev, cur, next, x, out);
+    }
+}
+
+mod linear_simd {
+    use fearless_simd::{Level, Select, Simd, SimdBase, dispatch};
+
+    use super::{CH_B, CH_G, CH_R};
+
+    #[inline(always)]
+    fn interior_row_f32_impl<S: Simd, const CE: u8, const CO: u8>(
+        simd: S,
+        prev: &[f32],
+        cur: &[f32],
+        next: &[f32],
+        out: &mut [f32],
+    ) -> usize {
+        let w = cur.len();
+        let n = S::f32s::LEN;
+        if w < n + 2 {
+            return 1;
+        }
+        let half = S::f32s::splat(simd, 0.5);
+        let quarter = S::f32s::splat(simd, 0.25);
+        let mask_odd_vals = [
+            1.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+        ];
+        let mask_odd =
+            S::f32s::from_slice(simd, &mask_odd_vals[..n]).simd_gt(S::f32s::splat(simd, 0.5));
+
+        let mut r_buf = [0.0_f32; 16];
+        let mut g_buf = [0.0_f32; 16];
+        let mut b_buf = [0.0_f32; 16];
+
+        let mut x = 1;
+        while x + n < w {
+            let p_l = S::f32s::from_slice(simd, &prev[x - 1..x - 1 + n]);
+            let p_c = S::f32s::from_slice(simd, &prev[x..x + n]);
+            let p_r = S::f32s::from_slice(simd, &prev[x + 1..x + 1 + n]);
+            let c_l = S::f32s::from_slice(simd, &cur[x - 1..x - 1 + n]);
+            let c_c = S::f32s::from_slice(simd, &cur[x..x + n]);
+            let c_r = S::f32s::from_slice(simd, &cur[x + 1..x + 1 + n]);
+            let n_l = S::f32s::from_slice(simd, &next[x - 1..x - 1 + n]);
+            let n_c = S::f32s::from_slice(simd, &next[x..x + n]);
+            let n_r = S::f32s::from_slice(simd, &next[x + 1..x + 1 + n]);
+
+            let cross = (c_l + c_r + p_c + n_c) * quarter;
+            let diag = (p_l + p_r + n_l + n_r) * quarter;
+            let lr = (c_l + c_r) * half;
+            let tb = (p_c + n_c) * half;
+
+            // `x` starts at 1 (odd), so lanes 0, 2, ... are `CO` (odd) and 1,
+            // 3, ... are `CE` (even).
+            let (r, g, b) = if CE == CH_R && CO == CH_G {
+                (
+                    mask_odd.select(lr, c_c),
+                    mask_odd.select(c_c, cross),
+                    mask_odd.select(tb, diag),
+                )
+            } else if CE == CH_G && CO == CH_R {
+                (
+                    mask_odd.select(c_c, lr),
+                    mask_odd.select(cross, c_c),
+                    mask_odd.select(diag, tb),
+                )
+            } else if CO == CH_B {
+                (
+                    mask_odd.select(diag, tb),
+                    mask_odd.select(cross, c_c),
+                    mask_odd.select(c_c, lr),
+                )
+            } else {
+                (
+                    mask_odd.select(tb, diag),
+                    mask_odd.select(c_c, cross),
+                    mask_odd.select(lr, c_c),
+                )
+            };
+
+            r.store_slice(&mut r_buf[..n]);
+            g.store_slice(&mut g_buf[..n]);
+            b.store_slice(&mut b_buf[..n]);
+            let out_slice = &mut out[x * 3..(x + n) * 3];
+            for (k, px) in out_slice.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *px = [r_buf[k], g_buf[k], b_buf[k]];
+            }
+            x += n;
+        }
+        x
+    }
+
+    #[inline(always)]
+    fn interior_row_f64_impl<S: Simd, const CE: u8, const CO: u8>(
+        simd: S,
+        prev: &[f64],
+        cur: &[f64],
+        next: &[f64],
+        out: &mut [f64],
+    ) -> usize {
+        let w = cur.len();
+        let n = S::f64s::LEN;
+        if w < n + 2 {
+            return 1;
+        }
+        let half = S::f64s::splat(simd, 0.5);
+        let quarter = S::f64s::splat(simd, 0.25);
+        let mask_odd_vals = [1.0_f64, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let mask_odd =
+            S::f64s::from_slice(simd, &mask_odd_vals[..n]).simd_gt(S::f64s::splat(simd, 0.5));
+
+        let mut r_buf = [0.0_f64; 8];
+        let mut g_buf = [0.0_f64; 8];
+        let mut b_buf = [0.0_f64; 8];
+
+        let mut x = 1;
+        while x + n < w {
+            let p_l = S::f64s::from_slice(simd, &prev[x - 1..x - 1 + n]);
+            let p_c = S::f64s::from_slice(simd, &prev[x..x + n]);
+            let p_r = S::f64s::from_slice(simd, &prev[x + 1..x + 1 + n]);
+            let c_l = S::f64s::from_slice(simd, &cur[x - 1..x - 1 + n]);
+            let c_c = S::f64s::from_slice(simd, &cur[x..x + n]);
+            let c_r = S::f64s::from_slice(simd, &cur[x + 1..x + 1 + n]);
+            let n_l = S::f64s::from_slice(simd, &next[x - 1..x - 1 + n]);
+            let n_c = S::f64s::from_slice(simd, &next[x..x + n]);
+            let n_r = S::f64s::from_slice(simd, &next[x + 1..x + 1 + n]);
+
+            let cross = (c_l + c_r + p_c + n_c) * quarter;
+            let diag = (p_l + p_r + n_l + n_r) * quarter;
+            let lr = (c_l + c_r) * half;
+            let tb = (p_c + n_c) * half;
+
+            let (r, g, b) = if CE == CH_R && CO == CH_G {
+                (
+                    mask_odd.select(lr, c_c),
+                    mask_odd.select(c_c, cross),
+                    mask_odd.select(tb, diag),
+                )
+            } else if CE == CH_G && CO == CH_R {
+                (
+                    mask_odd.select(c_c, lr),
+                    mask_odd.select(cross, c_c),
+                    mask_odd.select(diag, tb),
+                )
+            } else if CO == CH_B {
+                (
+                    mask_odd.select(diag, tb),
+                    mask_odd.select(cross, c_c),
+                    mask_odd.select(c_c, lr),
+                )
+            } else {
+                (
+                    mask_odd.select(tb, diag),
+                    mask_odd.select(c_c, cross),
+                    mask_odd.select(lr, c_c),
+                )
+            };
+
+            r.store_slice(&mut r_buf[..n]);
+            g.store_slice(&mut g_buf[..n]);
+            b.store_slice(&mut b_buf[..n]);
+            let out_slice = &mut out[x * 3..(x + n) * 3];
+            for (k, px) in out_slice.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *px = [r_buf[k], g_buf[k], b_buf[k]];
+            }
+            x += n;
+        }
+        x
+    }
+
+    pub(super) fn interior_row_f32<const CE: u8, const CO: u8>(
+        prev: &[f32],
+        cur: &[f32],
+        next: &[f32],
+        out: &mut [f32],
+    ) -> usize {
+        dispatch!(Level::new(), simd => interior_row_f32_impl::<_, CE, CO>(simd, prev, cur, next, out))
+    }
+
+    pub(super) fn interior_row_f64<const CE: u8, const CO: u8>(
+        prev: &[f64],
+        cur: &[f64],
+        next: &[f64],
+        out: &mut [f64],
+    ) -> usize {
+        dispatch!(Level::new(), simd => interior_row_f64_impl::<_, CE, CO>(simd, prev, cur, next, out))
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

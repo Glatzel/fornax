@@ -23,6 +23,7 @@ pub mod postprocessor;
 pub mod preprocessor;
 mod primitive;
 pub mod protocol;
+pub(crate) mod simd;
 mod utils;
 
 pub use bayer::{BayerChannel, BayerPattern};

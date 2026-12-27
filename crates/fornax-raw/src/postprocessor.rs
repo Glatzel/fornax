@@ -177,6 +177,16 @@ impl<T: RawFloat> CastColorOp<T> {
         match *self {
             Self::Identity => {}
             Self::Gains(gains) => {
+                if let Some(row_f32) = crate::simd::try_cast_slice_mut::<T, f32>(row) {
+                    let g = crate::simd::try_cast_slice::<T, f32>(&gains).unwrap();
+                    crate::simd::apply_gains_rgb_f32(row_f32, [g[0], g[1], g[2]]);
+                    return;
+                }
+                if let Some(row_f64) = crate::simd::try_cast_slice_mut::<T, f64>(row) {
+                    let g = crate::simd::try_cast_slice::<T, f64>(&gains).unwrap();
+                    crate::simd::apply_gains_rgb_f64(row_f64, [g[0], g[1], g[2]]);
+                    return;
+                }
                 for px in row.as_chunks_mut::<3>().0 {
                     px[0] = px[0] * gains[0];
                     px[1] = px[1] * gains[1];
@@ -184,6 +194,22 @@ impl<T: RawFloat> CastColorOp<T> {
                 }
             }
             Self::Matrix(matrix) => {
+                if let Some(row_f32) = crate::simd::try_cast_slice_mut::<T, f32>(row) {
+                    let m = crate::simd::try_cast_slice::<T, f32>(matrix.as_flattened()).unwrap();
+                    crate::simd::apply_matrix_rgb_f32(
+                        row_f32,
+                        [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]],
+                    );
+                    return;
+                }
+                if let Some(row_f64) = crate::simd::try_cast_slice_mut::<T, f64>(row) {
+                    let m = crate::simd::try_cast_slice::<T, f64>(matrix.as_flattened()).unwrap();
+                    crate::simd::apply_matrix_rgb_f64(
+                        row_f64,
+                        [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]],
+                    );
+                    return;
+                }
                 for px in row.as_chunks_mut::<3>().0 {
                     let red = matrix[0][0] * px[0] + matrix[0][1] * px[1] + matrix[0][2] * px[2];
                     let green = matrix[1][0] * px[0] + matrix[1][1] * px[1] + matrix[1][2] * px[2];

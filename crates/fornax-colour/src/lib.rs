@@ -38,6 +38,7 @@ pub mod models;
 pub mod rgb;
 pub mod route;
 pub mod scalar;
+mod simd;
 pub mod transfer;
 
 pub use adaptation::{
