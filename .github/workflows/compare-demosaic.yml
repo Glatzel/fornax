@@ -28,7 +28,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           run-install: false
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@14868f0513672fa9cee02c5bb822770549406e68 # v2026.12.7
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@68fcd0f9c27b21be4801a516e242213ba5a8e4ac # v2027.1.0
       - name: Install compare-demosaic environment
         run: pixi install -e compare-demosaic
       - name: Run demosaic comparison
