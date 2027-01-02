@@ -26,10 +26,16 @@ impl IDecoder for RawlerDecoder {
                 model,
                 make,
                 mode,
+                reason,
             } => DecodeError::Unsupported(
-                format!("{what}; make={make}, model={model}, mode={mode}").into(),
+                format!("{what}; make={make}, model={model}, mode={mode}, reason={reason:?}")
+                    .into(),
             ),
-            rawler::RawlerError::DecoderFailed(message) => DecodeError::Backend(message.into()),
+            rawler::RawlerError::DecoderFailed { message, context } => match context {
+                Some(context) => DecodeError::Backend(format!("{message}: {context}").into()),
+                None => DecodeError::Backend(message.into()),
+            },
+            other => DecodeError::Backend(other.to_string().into()),
         })?;
 
         Ok(Self { raw })
