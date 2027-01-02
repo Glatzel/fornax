@@ -16,6 +16,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && contains(github.event.comment.body, 'lefthook')) }}
     runs-on: ubuntu-latest
     steps:
-      - uses: Glatzel/template/.github/actions/common/lefthook@14868f0513672fa9cee02c5bb822770549406e68 # v2026.12.7
+      - uses: Glatzel/template/.github/actions/common/lefthook@68fcd0f9c27b21be4801a516e242213ba5a8e4ac # v2027.1.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
