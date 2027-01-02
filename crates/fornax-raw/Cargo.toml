@@ -57,7 +57,7 @@ strum.workspace = true
 bytemuck.workspace = true
 criterion.workspace = true
 csv.workspace = true
-flashraw = "=0.7.0"
+flashraw = "=0.7.3"
 fornax-devtool.workspace = true
 image.workspace = true
 insta.workspace = true
@@ -65,7 +65,7 @@ libc.workspace = true
 memmap2.workspace = true
 mischief.workspace = true
 rand.workspace = true
-rawler = "0.8.0"
+rawler = "0.9.0"
 rstest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -581,12 +581,11 @@ fn measure_flashraw(path: &Path, config: ProbeConfig) -> Result<TimedRaw, ProbeF
     let frame = raw
         .decode(DecodeOptions {
             backend: config.backend,
-            output,
             threads: config.flashraw_threads,
             crop: false,
             apply_opcodes: config.apply_opcodes,
             corruption_policy: CorruptionPolicy::Strict,
-            ..DecodeOptions::default()
+            ..DecodeOptions::new(output)
         })
         .map_err(|error| {
             ProbeFailure::Error(format!(
