@@ -21,40 +21,40 @@ fornax-tiff = { path = "./crates/fornax-tiff" }
 fornax-raw = { path = "./crates/fornax-raw" }
 
 # glatzel
-clap-style = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.0" }
-clerk = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.0" }
-generic-num = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.0" }
+clap-style = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.1" }
+clerk = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.1" }
+generic-num = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.1" }
 image = { git = "https://github.com/Glatzel/image-rs", default-features = false }
-mischief = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.0" }
-mischief-api = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.0", features = ["std"] }
+mischief = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.1" }
+mischief-api = { git = "https://github.com/Glatzel/toolbox", tag = "v2026.12.1", features = ["std"] }
 
 # other
 assert_cmd = "2.2.2"
 bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive", "string"] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
-criterion = { package = "codspeed-criterion-compat", version = "6.1.0" }
+criterion = { package = "codspeed-criterion-compat", version = "6.2.0" }
 csv = "1.4.0"
 fearless_simd = "1.4.0"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 hex = "0.4.3"
 insta = "1.49.0"
 jxl-oxide = "0.12.6"
-libc = "0.2.191"
+libc = "0.2.192"
 memmap2 = "0.9.12"
-num_enum = "0.7.6"
+num_enum = "0.7.7"
 num-traits = "0.2.19"
 predicates = "3.1.4"
 rand = "0.10.5"
 raw-cpuid = "11.6.0"
 rayon = "1.12.0"
 rstest = "0.29.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.157"
-sha2 = "0.11.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+sha2 = "0.11.3"
 strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
 weezl = "0.2.1"
-zstd = "0.14.5"
-zune-jpeg = "0.5.15"
+zstd = "0.14.6"
+zune-jpeg = "0.5.19"
