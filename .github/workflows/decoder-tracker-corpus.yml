@@ -37,7 +37,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           run-install: false
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@14868f0513672fa9cee02c5bb822770549406e68 # v2026.12.7
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@68fcd0f9c27b21be4801a516e242213ba5a8e4ac # v2027.1.0
         if: ${{ inputs.run_duckdb_tests }}
       - name: Install tracker tools
         run: pixi install -e tracker
@@ -101,7 +101,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Glatzel/template/.github/actions/rust/setup-rust@14868f0513672fa9cee02c5bb822770549406e68 # v2026.12.7
+      - uses: Glatzel/template/.github/actions/rust/setup-rust@68fcd0f9c27b21be4801a516e242213ba5a8e4ac # v2027.1.0
       - name: Build decoder-tracker
         run: cargo build --locked --release -p decoder-tracker
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

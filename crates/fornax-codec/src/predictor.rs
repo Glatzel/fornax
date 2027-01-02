@@ -377,9 +377,28 @@ fn integer_rows_strided<const ADD: bool>(
             return;
         }
         if !swap_bytes && matches!(stride, 2..=4) {
+            let mut scratch = [0_u16; 4];
             for row in payload.chunks_exact_mut(row_bytes) {
-                let handled = crate::simd::undiff_u16_strided(row, stride, swap_bytes);
-                debug_assert!(handled);
+                if !crate::simd::undiff_u16_strided(row, stride, swap_bytes) {
+                    let acc = &mut scratch[..stride];
+                    acc.fill(0);
+                    match byte_order {
+                        ByteOrder::Little => undiff_row_strided(
+                            row,
+                            acc,
+                            u16::from_le_bytes,
+                            u16::to_le_bytes,
+                            u16::wrapping_add,
+                        ),
+                        ByteOrder::Big => undiff_row_strided(
+                            row,
+                            acc,
+                            u16::from_be_bytes,
+                            u16::to_be_bytes,
+                            u16::wrapping_add,
+                        ),
+                    }
+                }
             }
             return;
         }
